@@ -238,7 +238,8 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
                 "{'vpn': " + key_setting + "}"], env=env, text=True)
             assert "('vpn',)" in need_out, "service must not read profile-supplied key paths"
 
-        # subscribe to Ip4Config / Ip6Config signals when Gio is available
+        # subscribe to Config / Ip4Config / Ip6Config signals when Gio is available
+        cfg_signals = []
         ip4_signals = []
         ip6_signals = []
         gio_conn = None
@@ -249,6 +250,11 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
                 Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
                 Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
                 None, None)
+            gio_conn.signal_subscribe(
+                bus_name, "org.freedesktop.NetworkManager.VPN.Plugin",
+                "Config", "/org/freedesktop/NetworkManager/VPN/Plugin",
+                None, Gio.DBusSignalFlags.NONE,
+                lambda c, s, o, i, sig, params: cfg_signals.append(params.unpack()[0]))
             gio_conn.signal_subscribe(
                 bus_name, "org.freedesktop.NetworkManager.VPN.Plugin",
                 "Ip4Config", "/org/freedesktop/NetworkManager/VPN/Plugin",
@@ -317,10 +323,13 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
                 while GLib.MainContext.default().iteration(False):
                     pass
                 time.sleep(0.01)
-            assert ip4_signals and ip6_signals, "expected Ip4Config and Ip6Config signals"
+            assert cfg_signals and ip4_signals and ip6_signals, (
+                "expected Config, Ip4Config, and Ip6Config signals"
+            )
+            assert cfg_signals[-1].get("can-persist") is True, cfg_signals[-1]
             assert ip4_signals[-1]["never-default"] is True, ip4_signals[-1]
             assert ip6_signals[-1]["never-default"] is False, ip6_signals[-1]
-            print("ok - mixed split-IPv4 / full-IPv6 never-default policies preserved")
+            print("ok - can-persist and independent IPv4/IPv6 never-default policies preserved")
 
         # rejected replacement must preserve active connection
         invalid_variant = conn_variant.replace("'port': '" + str(port) + "'",
@@ -446,11 +455,154 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
         svc_log.close()
 
 
+def test_profile_uuid_selection(tmp):
+    if not shutil.which("dbus-daemon"):
+        print("ok - SKIP profile UUID selection test (dbus-daemon unavailable)")
+        return
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError:
+        print("ok - SKIP profile UUID selection test (GObject introspection unavailable)")
+        return
+
+    nmcli_log = os.path.join(tmp, "nmcli.log")
+    stub_bin = os.path.join(tmp, "bin")
+    os.makedirs(stub_bin, exist_ok=True)
+    nmcli_stub = os.path.join(stub_bin, "nmcli")
+    with open(nmcli_stub, "w") as f:
+        f.write("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + nmcli_log + "\"\n")
+    os.chmod(nmcli_stub, 0o700)
+
+    bus_proc = subprocess.Popen(
+        ["dbus-daemon", "--session", "--print-address=1", "--nofork"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    connection = None
+    try:
+        address = bus_proc.stdout.readline().strip()
+        connection = Gio.DBusConnection.new_for_address_sync(
+            address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+            Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+        connection.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "RequestName",
+            GLib.Variant("(su)", ("org.freedesktop.NetworkManager", 0)),
+            GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 1000, None)
+
+        profiles = {
+            "/org/freedesktop/NetworkManager/Settings/1": {
+                "connection": {
+                    "id": GLib.Variant("s", "office"),
+                    "uuid": GLib.Variant("s", "00000000-0000-0000-0000-000000000001"),
+                    "type": GLib.Variant("s", "802-11-wireless"),
+                },
+            },
+            "/org/freedesktop/NetworkManager/Settings/2": {
+                "connection": {
+                    "id": GLib.Variant("s", "office"),
+                    "uuid": GLib.Variant("s", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                    "type": GLib.Variant("s", "vpn"),
+                },
+                "vpn": {
+                    "service-type": GLib.Variant("s", "org.freedesktop.NetworkManager.qlinq-vpn"),
+                },
+            },
+            "/org/freedesktop/NetworkManager/Settings/3": {
+                "connection": {
+                    "id": GLib.Variant("s", "wifi-only"),
+                    "uuid": GLib.Variant("s", "00000000-0000-0000-0000-000000000003"),
+                    "type": GLib.Variant("s", "802-11-wireless"),
+                },
+            },
+        }
+
+        settings_xml = """<node><interface name="org.freedesktop.NetworkManager.Settings">
+          <method name="ListConnections"><arg type="ao" direction="out"/></method>
+        </interface></node>"""
+        conn_xml = """<node><interface name="org.freedesktop.NetworkManager.Settings.Connection">
+          <method name="GetSettings"><arg type="a{sa{sv}}" direction="out"/></method>
+        </interface></node>"""
+        settings_info = Gio.DBusNodeInfo.new_for_xml(settings_xml)
+        conn_info = Gio.DBusNodeInfo.new_for_xml(conn_xml)
+
+        def on_list(conn, sender, path, iface, method, params, inv):
+            inv.return_value(GLib.Variant("(ao)", (list(profiles.keys()),)))
+
+        def on_get_settings(conn, sender, path, iface, method, params, inv):
+            inv.return_value(GLib.Variant("(a{sa{sv}})", (profiles[path],)))
+
+        connection.register_object("/org/freedesktop/NetworkManager/Settings",
+                                   settings_info.interfaces[0], on_list, None, None)
+        for p in list(profiles.keys()):
+            connection.register_object(p, conn_info.interfaces[0], on_get_settings, None, None)
+
+        env = os.environ.copy()
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = address
+        env["PATH"] = stub_bin + os.pathsep + env.get("PATH", "")
+
+        def run_helper(*args):
+            p = subprocess.Popen([QLINQ_VPN_NM_BIN] + list(args),
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            deadline = time.monotonic() + 5
+            while p.poll() is None and time.monotonic() < deadline:
+                while GLib.MainContext.default().iteration(False):
+                    pass
+                time.sleep(0.01)
+            out, err = p.communicate(timeout=1)
+            return p.returncode, out, err
+
+        for op in ("up", "down", "delete"):
+            rc, _, err = run_helper(op, "office")
+            assert rc == 0, f"{op} failed: {err}"
+
+        with open(nmcli_log) as f:
+            lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+        assert lines == [
+            "connection up uuid aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "connection down uuid aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "connection delete uuid aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        ], lines
+
+        # non-VPN profile with matching name must not invoke nmcli
+        rc, _, _ = run_helper("delete", "wifi-only")
+        assert rc != 0
+        with open(nmcli_log) as f:
+            assert len(f.readlines()) == 3
+
+        # duplicate Qlinq VPN profiles with same display name must fail as ambiguous
+        dup_path = "/org/freedesktop/NetworkManager/Settings/4"
+        profiles[dup_path] = {
+            "connection": {
+                "id": GLib.Variant("s", "office"),
+                "uuid": GLib.Variant("s", "ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                "type": GLib.Variant("s", "vpn"),
+            },
+            "vpn": {
+                "service-type": GLib.Variant("s", "org.freedesktop.NetworkManager.qlinq-vpn"),
+            },
+        }
+        connection.register_object(dup_path, conn_info.interfaces[0], on_get_settings, None, None)
+        rc, _, err = run_helper("delete", "office")
+        assert rc != 0 and "UUID" in err, err
+        with open(nmcli_log) as f:
+            assert len(f.readlines()) == 3
+
+        # explicit UUID still disambiguates cleanly
+        rc, _, err = run_helper("delete", "ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee")
+        assert rc == 0, err
+        print("ok - up/down/delete resolve unique Qlinq VPN UUID and reject ambiguity")
+    finally:
+        if connection:
+            connection.close_sync(None)
+        bus_proc.terminate()
+        bus_proc.wait(timeout=3)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="qlinq-vpn-nm-test-") as tmp:
         key_path, key_b64 = test_cli_keyfile_export(tmp)
         test_profile_safety(tmp, key_path)
         test_structured_profile_add(tmp, key_path, key_b64)
+        test_profile_uuid_selection(tmp)
         test_dbus_plugin_lifecycle(tmp, key_path, key_b64)
 
 

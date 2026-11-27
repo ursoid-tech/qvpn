@@ -38,6 +38,8 @@ bool qlinq_vpn_ios_is_connected(qlinq_vpn_ios_handle_t *h);
 size_t qlinq_vpn_ios_stats_json(qlinq_vpn_ios_handle_t *h, char *buf,
                                 size_t cap);
 
+void qlinq_vpn_ios_cancel(qlinq_vpn_ios_handle_t *h);
+
 void qlinq_vpn_ios_stop(qlinq_vpn_ios_handle_t *h);
 
 #ifdef __cplusplus

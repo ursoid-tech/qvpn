@@ -137,6 +137,14 @@ int qlinq_vpn_ios_get_state(qlinq_vpn_ios_handle_t *h) {
   return atomic_load_explicit(&h->last_state, memory_order_relaxed);
 }
 
+void qlinq_vpn_ios_cancel(qlinq_vpn_ios_handle_t *h) {
+  if (!h)
+    return;
+  atomic_store_explicit(&h->stopping, true, memory_order_relaxed);
+  if (h->session)
+    qlinq_vpn_session_stop(h->session);
+}
+
 void qlinq_vpn_ios_stop(qlinq_vpn_ios_handle_t *h) {
   if (!h)
     return;

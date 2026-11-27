@@ -427,6 +427,8 @@ static void publish_nm_ip_configs(nm_plugin_ctx_t *ctx) {
                         g_variant_new_uint32((guint32)ctx->cfg.mtu));
   g_variant_builder_add(&gen, "{sv}", "has-ip4", g_variant_new_boolean(TRUE));
   g_variant_builder_add(&gen, "{sv}", "has-ip6", g_variant_new_boolean(TRUE));
+  g_variant_builder_add(&gen, "{sv}", "can-persist",
+                        g_variant_new_boolean(TRUE));
 
   struct in_addr gw4;
   struct in6_addr gw6;

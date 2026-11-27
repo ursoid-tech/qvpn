@@ -24,26 +24,31 @@ final class VPNManager: ObservableObject {
     private var statusObserver: NSObjectProtocol?
 
     func loadOrCreate() async throws {
-        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        if let existing = managers.first {
-            manager = existing
-        } else {
-            let m = NETunnelProviderManager()
-            let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = Self.tunnelBundleID
-            proto.serverAddress = "qlinq-vpn"
-            m.protocolConfiguration = proto
-            m.localizedDescription = "qlinq-vpn"
-            m.isEnabled = true
-            try await m.saveToPreferences()
-            try await m.loadFromPreferences()
-            manager = m
-        }
+        do {
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            if let existing = managers.first {
+                manager = existing
+            } else {
+                let m = NETunnelProviderManager()
+                let proto = NETunnelProviderProtocol()
+                proto.providerBundleIdentifier = Self.tunnelBundleID
+                proto.serverAddress = "qlinq-vpn"
+                m.protocolConfiguration = proto
+                m.localizedDescription = "qlinq-vpn"
+                m.isEnabled = true
+                try await m.saveToPreferences()
+                try await m.loadFromPreferences()
+                manager = m
+            }
 
-        if let m = manager, !m.isEnabled {
-            m.isEnabled = true
-            try await m.saveToPreferences()
-            try await m.loadFromPreferences()
+            if let m = manager, !m.isEnabled {
+                m.isEnabled = true
+                try await m.saveToPreferences()
+                try await m.loadFromPreferences()
+            }
+        } catch {
+            lastError = error.localizedDescription
+            throw error
         }
 
         if let m = manager {
@@ -55,6 +60,9 @@ final class VPNManager: ObservableObject {
             }
         }
 
+        if let observer = statusObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
             object: manager?.connection,
@@ -64,13 +72,15 @@ final class VPNManager: ObservableObject {
                 self?.updateStatus()
             }
         }
+        lastError = nil
         updateStatus()
     }
 
     func connect() throws {
         guard let manager else {
-            lastError = "VPN manager not initialized"
-            return
+            let err = QlinqVPNError.nativeFailure("VPN configuration permission is required")
+            lastError = err.localizedDescription
+            throw err
         }
         lastError = nil
         lastDisconnect = nil
@@ -82,6 +92,20 @@ final class VPNManager: ObservableObject {
             lastError = error.localizedDescription
             connectionInitiated = false
             throw error
+        }
+    }
+
+    func connect(with profile: VPNProfile) async {
+        do {
+            if manager == nil {
+                try await loadOrCreate()
+            }
+            try await updateConfig(profile.serverConfig)
+            connectedProfileID = profile.id
+            try connect()
+        } catch {
+            lastError = error.localizedDescription
+            connectionInitiated = false
         }
     }
 
@@ -113,14 +137,22 @@ final class VPNManager: ObservableObject {
     }
 
     func updateConfig(_ config: ServerConfig) async throws {
+        if manager == nil {
+            try await loadOrCreate()
+        }
         guard let manager else { return }
         if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
             proto.providerBundleIdentifier = Self.tunnelBundleID
             proto.serverAddress = config.serverAddress
         }
         manager.isEnabled = true
-        try await manager.saveToPreferences()
-        try await manager.loadFromPreferences()
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
     }
 
     private func updateStatus() {

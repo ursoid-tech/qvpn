@@ -670,6 +670,109 @@ static bool query_dbus_stats(bool session_bus, const char *explicit_bus,
   return printed;
 }
 
+static bool resolve_unique_qlinq_profile_uuid(const char *profile,
+                                              char uuid_out[64]) {
+  uuid_out[0] = '\0';
+  if (!profile || !*profile)
+    return false;
+
+  GError *err = NULL;
+  GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
+  if (!bus) {
+    fprintf(stderr, "qlinq-vpn-nm: cannot connect to D-Bus: %s\n",
+            err ? err->message : "unknown error");
+    if (err)
+      g_error_free(err);
+    return false;
+  }
+
+  GVariant *list_res = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.NetworkManager",
+      "/org/freedesktop/NetworkManager/Settings",
+      "org.freedesktop.NetworkManager.Settings", "ListConnections", NULL,
+      G_VARIANT_TYPE("(ao)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &err);
+  if (!list_res) {
+    fprintf(stderr, "qlinq-vpn-nm: cannot list NetworkManager profiles: %s\n",
+            err ? err->message : "unknown error");
+    if (err)
+      g_error_free(err);
+    g_object_unref(bus);
+    return false;
+  }
+
+  GVariantIter *iter = NULL;
+  g_variant_get(list_res, "(ao)", &iter);
+  const gchar *conn_path = NULL;
+  size_t matches = 0;
+  while (g_variant_iter_loop(iter, "&o", &conn_path)) {
+    GVariant *settings_res = g_dbus_connection_call_sync(
+        bus, "org.freedesktop.NetworkManager", conn_path,
+        "org.freedesktop.NetworkManager.Settings.Connection", "GetSettings",
+        NULL, G_VARIANT_TYPE("(a{sa{sv}})"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL,
+        NULL);
+    if (!settings_res)
+      continue;
+    GVariant *settings = g_variant_get_child_value(settings_res, 0);
+    GVariant *conn_sec =
+        g_variant_lookup_value(settings, "connection", G_VARIANT_TYPE("a{sv}"));
+    GVariant *vpn_sec =
+        g_variant_lookup_value(settings, "vpn", G_VARIANT_TYPE("a{sv}"));
+    if (conn_sec && vpn_sec) {
+      const gchar *ctype = NULL;
+      const gchar *cid = NULL;
+      const gchar *cuuid = NULL;
+      const gchar *stype = NULL;
+      (void)g_variant_lookup(conn_sec, "type", "&s", &ctype);
+      (void)g_variant_lookup(conn_sec, "id", "&s", &cid);
+      (void)g_variant_lookup(conn_sec, "uuid", "&s", &cuuid);
+      (void)g_variant_lookup(vpn_sec, "service-type", "&s", &stype);
+      if (ctype && strcmp(ctype, "vpn") == 0 && stype &&
+          strcmp(stype, NM_SERVICE_TYPE) == 0 && cuuid && *cuuid &&
+          (strcmp(cuuid, profile) == 0 || (cid && strcmp(cid, profile) == 0))) {
+        if (matches == 0)
+          snprintf(uuid_out, 64, "%s", cuuid);
+        matches++;
+      }
+    }
+    if (conn_sec)
+      g_variant_unref(conn_sec);
+    if (vpn_sec)
+      g_variant_unref(vpn_sec);
+    g_variant_unref(settings);
+    g_variant_unref(settings_res);
+  }
+  g_variant_iter_free(iter);
+  g_variant_unref(list_res);
+  g_object_unref(bus);
+
+  if (matches == 0) {
+    fprintf(stderr, "qlinq-vpn-nm: no Qlinq VPN profile found for '%s'\n",
+            profile);
+    return false;
+  }
+  if (matches > 1) {
+    uuid_out[0] = '\0';
+    fprintf(stderr,
+            "qlinq-vpn-nm: profile '%s' matches %zu Qlinq VPN profiles; "
+            "specify UUID instead\n",
+            profile, matches);
+    return false;
+  }
+  return true;
+}
+
+static int run_profile_nmcli_op(const char *op, const char *profile) {
+  if (!valid_profile_name(profile)) {
+    fprintf(stderr, "qlinq-vpn-nm: invalid profile identifier '%s'\n", profile);
+    return 1;
+  }
+  char uuid[64];
+  if (!resolve_unique_qlinq_profile_uuid(profile, uuid))
+    return 1;
+  char *args[] = {"nmcli", "connection", (char *)op, "uuid", uuid, NULL};
+  return exec_nmcli(args);
+}
+
 static int cmd_status(int argc, char **argv) {
   bool raw_json = false;
   bool session_bus = false;
@@ -707,10 +810,8 @@ static int cmd_status(int argc, char **argv) {
 
   if (got_dbus)
     printf("\n");
-  if (profile) {
-    char *args[] = {"nmcli", "connection", "show", "id", (char *)profile, NULL};
-    return exec_nmcli(args);
-  }
+  if (profile)
+    return run_profile_nmcli_op("show", profile);
   char *args[] = {"nmcli", "connection", "show", "--active", NULL};
   return exec_nmcli(args);
 }
@@ -749,24 +850,21 @@ int main(int argc, char **argv) {
       usage(stderr, argv[0]);
       return 1;
     }
-    char *args[] = {"nmcli", "connection", "up", "id", argv[2], NULL};
-    return exec_nmcli(args);
+    return run_profile_nmcli_op("up", argv[2]);
   }
   if (strcmp(cmd, "down") == 0) {
     if (argc < 3) {
       usage(stderr, argv[0]);
       return 1;
     }
-    char *args[] = {"nmcli", "connection", "down", "id", argv[2], NULL};
-    return exec_nmcli(args);
+    return run_profile_nmcli_op("down", argv[2]);
   }
   if (strcmp(cmd, "delete") == 0) {
     if (argc < 3) {
       usage(stderr, argv[0]);
       return 1;
     }
-    char *args[] = {"nmcli", "connection", "delete", "id", argv[2], NULL};
-    return exec_nmcli(args);
+    return run_profile_nmcli_op("delete", argv[2]);
   }
   if (strcmp(cmd, "status") == 0) {
     return cmd_status(argc, argv);

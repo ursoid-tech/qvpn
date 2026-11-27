@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -17,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import android.util.Base64
 import androidx.core.app.ServiceCompat
@@ -39,6 +41,14 @@ class QlinqVpnService : VpnService() {
 
         @Volatile
         var running: Boolean = false
+            private set
+
+        @Volatile
+        var currentStatus: String = "stopped"
+            private set
+
+        @Volatile
+        var lastError: String? = null
             private set
 
         fun start(context: Context) {
@@ -81,6 +91,9 @@ class QlinqVpnService : VpnService() {
     }
 
     private var cellularCallback: ConnectivityManager.NetworkCallback? = null
+    private var uplinkCallback: ConnectivityManager.NetworkCallback? = null
+    private val networkByIface = ConcurrentHashMap<String, Network>()
+    private val ifaceByNetwork = ConcurrentHashMap<Network, String>()
     private val operations get() = nativeOperations
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var stopRequested = false
@@ -101,11 +114,12 @@ class QlinqVpnService : VpnService() {
             ACTION_START, SERVICE_INTERFACE, null -> {
                 startForegroundCompat()
                 if (running) {
-                    broadcastState(true, "connected")
+                    broadcastState(true, currentStatus, lastError)
                     return START_STICKY
                 }
                 stopRequested = false
                 running = true
+                lastError = null
                 broadcastState(true, "starting")
                 operations.execute {
                     try {
@@ -120,6 +134,39 @@ class QlinqVpnService : VpnService() {
         }
     }
 
+    private fun recordNetwork(cm: ConnectivityManager, network: Network, lp: LinkProperties? = null) {
+        val props = lp ?: runCatching { cm.getLinkProperties(network) }.getOrNull() ?: return
+        val ifname = props.interfaceName?.takeIf { it.isNotBlank() } ?: return
+        val prev = ifaceByNetwork.put(network, ifname)
+        if (prev != null && prev != ifname) {
+            networkByIface.remove(prev, network)
+        }
+        networkByIface[ifname] = network
+    }
+
+    private fun forgetNetwork(network: Network) {
+        val ifname = ifaceByNetwork.remove(network)
+        if (ifname != null) {
+            networkByIface.remove(ifname, network)
+        }
+    }
+
+    fun networkHandleForInterface(ifname: String): Long {
+        if (ifname.isBlank()) return 0L
+        networkByIface[ifname]?.let { return it.networkHandle }
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return 0L
+        for (net in runCatching { cm.allNetworks }.getOrDefault(emptyArray())) {
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+            val lp = runCatching { cm.getLinkProperties(net) }.getOrNull() ?: continue
+            if (lp.interfaceName == ifname) {
+                recordNetwork(cm, net, lp)
+                return net.networkHandle
+            }
+        }
+        return 0L
+    }
+
     @Synchronized
     private fun requestCellularForMultipath(enable: Boolean) {
         val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
@@ -127,14 +174,53 @@ class QlinqVpnService : VpnService() {
             runCatching { cm.unregisterNetworkCallback(it) }
             cellularCallback = null
         }
+        uplinkCallback?.let {
+            runCatching { cm.unregisterNetworkCallback(it) }
+            uplinkCallback = null
+        }
+        networkByIface.clear()
+        ifaceByNetwork.clear()
         if (!enable) return
+
+        val uplinkReq = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val ucb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                recordNetwork(cm, network)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                recordNetwork(cm, network, linkProperties)
+            }
+
+            override fun onLost(network: Network) {
+                forgetNetwork(network)
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(uplinkReq, ucb)
+            uplinkCallback = ucb
+        }
 
         val req = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {}
+            override fun onAvailable(network: Network) {
+                recordNetwork(cm, network)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                recordNetwork(cm, network, linkProperties)
+            }
+
+            override fun onLost(network: Network) {
+                forgetNetwork(network)
+            }
         }
         runCatching {
             cm.requestNetwork(req, cb)
@@ -281,6 +367,12 @@ class QlinqVpnService : VpnService() {
     }
 
     private fun broadcastState(isRunning: Boolean, status: String, error: String? = null) {
+        currentStatus = status
+        if (error != null) {
+            lastError = error
+        } else if (status == "connected" || status == "stopped") {
+            lastError = null
+        }
         sendBroadcast(
             Intent(ACTION_STATE)
                 .setPackage(packageName)

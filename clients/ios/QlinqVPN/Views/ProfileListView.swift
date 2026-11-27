@@ -221,9 +221,7 @@ struct ProfileListView: View {
             vpnManager.disconnect()
         } else if let profile = profileStore.selectedProfile, readiness.isReady {
             Task {
-                try? await vpnManager.updateConfig(profile.serverConfig)
-                vpnManager.connectedProfileID = profile.id
-                try? vpnManager.connect()
+                await vpnManager.connect(with: profile)
             }
         }
     }

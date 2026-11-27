@@ -17,6 +17,7 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <android/multinetwork.h>
 #define LOG_TAG "qlinq-vpn"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
@@ -33,6 +34,7 @@ static pthread_mutex_t g_lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
 static uintptr_t g_generation;
 static jobject g_service;
 static jmethodID g_protect_mid;
+static jmethodID g_net_handle_mid;
 static jmethodID g_state_mid;
 static qlinq_vpn_session_t *g_session;
 static char g_cache_dir[256];
@@ -85,6 +87,47 @@ static int android_protect_socket(int fd, void *user_data) {
   if (attached)
     (*g_jvm)->DetachCurrentThread(g_jvm);
   return ok == JNI_TRUE ? 0 : -1;
+}
+
+static int android_bind_socket_to_iface(int fd, const char *ifname,
+                                        void *user_data) {
+  (void)user_data;
+  if (fd < 0 || !ifname || !*ifname)
+    return -1;
+  bool attached = false;
+  JNIEnv *env = get_jni_env(&attached);
+  if (!env)
+    return -1;
+  pthread_mutex_lock(&g_mu);
+  jobject svc = g_service ? (*env)->NewLocalRef(env, g_service) : NULL;
+  jmethodID mid = g_net_handle_mid;
+  pthread_mutex_unlock(&g_mu);
+
+  jlong net_handle = 0;
+  if (svc && mid) {
+    jstring jif = (*env)->NewStringUTF(env, ifname);
+    if (jif) {
+      net_handle = (*env)->CallLongMethod(env, svc, mid, jif);
+      (*env)->DeleteLocalRef(env, jif);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+      (*env)->ExceptionClear(env);
+      net_handle = 0;
+    }
+  }
+  if (svc)
+    (*env)->DeleteLocalRef(env, svc);
+  if (attached)
+    (*g_jvm)->DetachCurrentThread(g_jvm);
+
+  if (net_handle == 0)
+    return -1;
+#ifdef __ANDROID__
+  return android_setsocknetwork((net_handle_t)net_handle, fd) == 0 ? 0 : -1;
+#else
+  (void)fd;
+  return 0;
+#endif
 }
 
 static void android_on_state(qlinq_vpn_state_t st, const char *detail,
@@ -148,11 +191,14 @@ JNIEXPORT void JNICALL Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_bindService(
     g_service = NULL;
   }
   g_protect_mid = NULL;
+  g_net_handle_mid = NULL;
   g_state_mid = NULL;
   if (svc) {
     g_service = (*env)->NewGlobalRef(env, svc);
     jclass cls = (*env)->GetObjectClass(env, svc);
     g_protect_mid = (*env)->GetMethodID(env, cls, "protect", "(I)Z");
+    g_net_handle_mid = (*env)->GetMethodID(
+        env, cls, "networkHandleForInterface", "(Ljava/lang/String;)J");
     g_state_mid = (*env)->GetMethodID(env, cls, "onNativeState",
                                       "(ILjava/lang/String;J)V");
     (*env)->DeleteLocalRef(env, cls);
@@ -214,6 +260,7 @@ JNIEXPORT jint JNICALL Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_start(
   cfg.borrowed_tun_fd = (int)tun_fd;
   cfg.close_borrowed_tun = true;
   cfg.protect_fd = android_protect_socket;
+  cfg.bind_iface = android_bind_socket_to_iface;
   cfg.state_cb = android_on_state;
   cfg.state_user_data = (void *)generation;
   cfg.log_cb = android_on_log;

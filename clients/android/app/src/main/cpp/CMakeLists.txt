@@ -68,7 +68,6 @@ set(QLINQ_ENGINE_SRCS
   ${QLINQ_DIR}/src/common/qlinq.c
   ${QLINQ_DIR}/src/common/transport_flexicast.c
   ${QLINQ_DIR}/src/common/transport_flexicast_dispatch.c
-  ${QLINQ_DIR}/src/common/transport_flexicast_host.c
   ${QLINQ_DIR}/src/common/transport_repair_policy.c
   ${QLINQ_DIR}/src/common/transport_policy_scheduler.c
   ${QLINQ_DIR}/src/common/cli_parse.c
@@ -92,9 +91,7 @@ set(QLINQ_ENGINE_SRCS
   ${QLINQ_DIR}/src/common/transport_drive.c
   ${QLINQ_DIR}/src/common/transport_quicly.c
   ${QLINQ_DIR}/src/common/transport_time.c
-  ${QLINQ_DIR}/src/common/transport_poll_host.c
   ${QLINQ_DIR}/src/common/transport_udp.c
-  ${QLINQ_DIR}/src/common/ifmon.c
   ${QLINQ_DIR}/src/common/fec.c
 )
 
@@ -157,7 +154,8 @@ endif()
 
 if(ANDROID)
   find_library(log-lib log REQUIRED)
-  target_link_libraries(qlinq_vpn PRIVATE ${log-lib} m dl)
+  find_library(android-lib android REQUIRED)
+  target_link_libraries(qlinq_vpn PRIVATE ${log-lib} ${android-lib} m dl)
 else()
   set_target_properties(qlinq_vpn PROPERTIES OUTPUT_NAME qlinq-vpn)
   target_link_libraries(qlinq_vpn PRIVATE m)

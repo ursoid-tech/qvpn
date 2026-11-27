@@ -95,9 +95,12 @@ typedef struct {
   size_t path_count;
   qlinq_vpn_path_stats_t paths[QLINQ_VPN_MAX_UPLINKS];
   bool connected;
+  bool multipath_negotiated;
 } qlinq_vpn_stats_t;
 
 typedef int (*qlinq_vpn_protect_fd_fn)(int fd, void *user_data);
+typedef int (*qlinq_vpn_bind_iface_fn)(int fd, const char *ifname,
+                                       void *user_data);
 typedef void (*qlinq_vpn_tun_output_fn)(const uint8_t *packet, size_t len,
                                         void *user_data);
 typedef void (*qlinq_vpn_state_fn)(qlinq_vpn_state_t state, const char *detail,
@@ -134,6 +137,8 @@ typedef struct {
   bool close_borrowed_tun;
   qlinq_vpn_protect_fd_fn protect_fd;
   void *protect_user_data;
+  qlinq_vpn_bind_iface_fn bind_iface;
+  void *bind_iface_user_data;
   qlinq_vpn_tun_output_fn tun_output;
   void *tun_output_user_data;
   qlinq_vpn_state_fn state_cb;

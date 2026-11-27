@@ -37,12 +37,15 @@ private func nativeStateCallback(
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     // serialize native handle lifecycle and packet flow
     private let lifecycleQueue = DispatchQueue(label: "io.sleepybishop.qlinqvpn.tunnel")
+    // run blocking readiness waits and worker joins off lifecycleQueue so stopTunnel never stalls
+    private let waitQueue = DispatchQueue(label: "io.sleepybishop.qlinqvpn.tunnel.wait", qos: .userInitiated)
     private var nativeHandle: OpaquePointer?
     private var nativeContext: NativePacketContext?
     private var generation = UUID()
     private let inboundLock = NSLock()
     private var pendingInboundPackets = 0
     private var currentProfileID: UUID?
+    private var isStarting = false
     private var isActive = false
 
     override func startTunnel(
@@ -69,14 +72,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let tempDir = FileManager.default.temporaryDirectory.path
 
         lifecycleQueue.async {
-            guard self.nativeHandle == nil else {
+            guard self.nativeHandle == nil, !self.isStarting else {
                 completionHandler(QlinqVPNError.nativeFailure("Tunnel already started"))
                 return
             }
 
+            self.isStarting = true
             self.currentProfileID = selectedID
-            self.generation = UUID()
-            let context = NativePacketContext(provider: self, generation: self.generation)
+            let gen = UUID()
+            self.generation = gen
+            let context = NativePacketContext(provider: self, generation: gen)
             self.nativeContext = context
             var errBuf = [CChar](repeating: 0, count: 256)
             let selfPtr = Unmanaged.passUnretained(context).toOpaque()
@@ -99,6 +104,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             guard let handle else {
+                self.isStarting = false
                 self.nativeContext = nil
                 let detail = String(cString: errBuf)
                 DisconnectInfo.save(DisconnectInfo(
@@ -112,67 +118,101 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             self.nativeHandle = handle
-            var resolvedBuf = [CChar](repeating: 0, count: 128)
-            let ready = qlinq_vpn_ios_wait_ready(
-                handle,
-                10000,
-                &resolvedBuf,
-                resolvedBuf.count,
-                &errBuf,
-                errBuf.count
-            )
+            self.waitQueue.async {
+                var waitErrBuf = [CChar](repeating: 0, count: 256)
+                var resolvedBuf = [CChar](repeating: 0, count: 128)
+                let ready = withExtendedLifetime(context) {
+                    qlinq_vpn_ios_wait_ready(
+                        handle,
+                        10000,
+                        &resolvedBuf,
+                        resolvedBuf.count,
+                        &waitErrBuf,
+                        waitErrBuf.count
+                    )
+                }
+                let detail = String(cString: waitErrBuf)
+                let resolvedIP = String(cString: resolvedBuf)
 
-            guard ready else {
-                let detail = String(cString: errBuf)
-                qlinq_vpn_ios_stop(handle)
-                self.nativeHandle = nil
-                self.nativeContext = nil
-                DisconnectInfo.save(DisconnectInfo(
-                    code: .handshakeFailed,
-                    detail: detail,
-                    timestamp: Date(),
-                    profileID: selectedID
-                ))
-                completionHandler(QlinqVPNError.nativeFailure(detail))
-                return
-            }
-
-            let resolvedIP = String(cString: resolvedBuf)
-            let remoteAddr = resolvedIP.isEmpty ? cfg.serverAddress : resolvedIP
-            DisconnectInfo.clear()
-
-            self.applyNetworkSettings(config: cfg, resolvedServerIP: remoteAddr) { error in
                 self.lifecycleQueue.async {
-                    guard self.nativeHandle == handle else {
+                    guard self.nativeHandle == handle, self.generation == gen else {
                         completionHandler(QlinqVPNError.nativeFailure("Tunnel startup was cancelled"))
                         return
                     }
-                    if let error {
+
+                    guard ready else {
+                        self.isStarting = false
                         self.nativeHandle = nil
-                        qlinq_vpn_ios_stop(handle)
+                        let ctx = self.nativeContext
                         self.nativeContext = nil
-                        completionHandler(error)
-                        return
-                    }
-                    let curState = qlinq_vpn_ios_get_state(handle)
-                    if curState == 0 || curState == 4 {
-                        self.nativeHandle = nil
-                        qlinq_vpn_ios_stop(handle)
-                        self.nativeContext = nil
-                        let msg = "Tunnel session terminated during setup"
+                        qlinq_vpn_ios_cancel(handle)
                         DisconnectInfo.save(DisconnectInfo(
-                            code: .connectionLost,
-                            detail: msg,
+                            code: .handshakeFailed,
+                            detail: detail,
                             timestamp: Date(),
                             profileID: selectedID
                         ))
-                        completionHandler(QlinqVPNError.nativeFailure(msg))
+                        self.waitQueue.async {
+                            withExtendedLifetime(ctx) {
+                                qlinq_vpn_ios_stop(handle)
+                            }
+                            completionHandler(QlinqVPNError.nativeFailure(detail))
+                        }
                         return
                     }
-                    self.isActive = true
-                    self.reasserting = (curState == 3)
-                    self.readOutboundLoop()
-                    completionHandler(nil)
+
+                    let remoteAddr = resolvedIP.isEmpty ? cfg.serverAddress : resolvedIP
+                    DisconnectInfo.clear()
+
+                    self.applyNetworkSettings(config: cfg, resolvedServerIP: remoteAddr) { error in
+                        self.lifecycleQueue.async {
+                            guard self.nativeHandle == handle, self.generation == gen else {
+                                completionHandler(QlinqVPNError.nativeFailure("Tunnel startup was cancelled"))
+                                return
+                            }
+                            if let error {
+                                self.isStarting = false
+                                self.nativeHandle = nil
+                                let ctx = self.nativeContext
+                                self.nativeContext = nil
+                                qlinq_vpn_ios_cancel(handle)
+                                self.waitQueue.async {
+                                    withExtendedLifetime(ctx) {
+                                        qlinq_vpn_ios_stop(handle)
+                                    }
+                                    completionHandler(error)
+                                }
+                                return
+                            }
+                            let curState = qlinq_vpn_ios_get_state(handle)
+                            if curState == 0 || curState == 4 {
+                                self.isStarting = false
+                                self.nativeHandle = nil
+                                let ctx = self.nativeContext
+                                self.nativeContext = nil
+                                qlinq_vpn_ios_cancel(handle)
+                                let msg = "Tunnel session terminated during setup"
+                                DisconnectInfo.save(DisconnectInfo(
+                                    code: .connectionLost,
+                                    detail: msg,
+                                    timestamp: Date(),
+                                    profileID: selectedID
+                                ))
+                                self.waitQueue.async {
+                                    withExtendedLifetime(ctx) {
+                                        qlinq_vpn_ios_stop(handle)
+                                    }
+                                    completionHandler(QlinqVPNError.nativeFailure(msg))
+                                }
+                                return
+                            }
+                            self.isStarting = false
+                            self.isActive = true
+                            self.reasserting = (curState == 3)
+                            self.readOutboundLoop()
+                            completionHandler(nil)
+                        }
+                    }
                 }
             }
         }
@@ -184,6 +224,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         qlog("stopTunnel reason=\(reason.rawValue)")
         lifecycleQueue.async {
+            self.isStarting = false
             self.isActive = false
             self.generation = UUID()
             if reason == .userInitiated || reason == .appUpdate || reason == .none {
@@ -194,12 +235,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     profileID: self.currentProfileID
                 ))
             }
-            if let h = self.nativeHandle {
-                self.nativeHandle = nil
-                qlinq_vpn_ios_stop(h)
-            }
+            let h = self.nativeHandle
+            let ctx = self.nativeContext
+            self.nativeHandle = nil
             self.nativeContext = nil
-            completionHandler()
+            if let h {
+                qlinq_vpn_ios_cancel(h)
+                self.waitQueue.async {
+                    withExtendedLifetime(ctx) {
+                        qlinq_vpn_ios_stop(h)
+                    }
+                    completionHandler()
+                }
+            } else {
+                completionHandler()
+            }
         }
     }
 
@@ -243,10 +293,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     timestamp: Date(),
                     profileID: self.currentProfileID
                 ))
+                let ctx = self.nativeContext
                 self.nativeHandle = nil
                 self.nativeContext = nil
-                qlinq_vpn_ios_stop(h)
-                self.cancelTunnelWithError(QlinqVPNError.nativeFailure(msg))
+                qlinq_vpn_ios_cancel(h)
+                self.waitQueue.async {
+                    withExtendedLifetime(ctx) {
+                        qlinq_vpn_ios_stop(h)
+                    }
+                    self.cancelTunnelWithError(QlinqVPNError.nativeFailure(msg))
+                }
             default:
                 break
             }

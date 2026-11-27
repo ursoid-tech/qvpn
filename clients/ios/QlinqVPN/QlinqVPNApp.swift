@@ -10,7 +10,11 @@ struct QlinqVPNApp: App {
             ProfileListView(profileStore: profileStore)
                 .environmentObject(vpnManager)
                 .task {
-                    try? await vpnManager.loadOrCreate()
+                    do {
+                        try await vpnManager.loadOrCreate()
+                    } catch {
+                        vpnManager.lastError = error.localizedDescription
+                    }
                 }
         }
     }

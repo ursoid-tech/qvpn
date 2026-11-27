@@ -33,6 +33,10 @@ bool qlinq_vpn_os_default_ext_if(char if_out[IFNAMSIZ]);
 typedef struct {
   unsigned int applied;
   char ext_if[64];
+  char server_route_dst[136];
+  char server_gw[64];
+  char server_dev[IFNAMSIZ];
+  bool server_is_ipv6;
 } qlinq_vpn_os_network_state_t;
 
 bool qlinq_vpn_os_setup_network(const qlinq_vpn_config_t *cfg,
@@ -40,7 +44,7 @@ bool qlinq_vpn_os_setup_network(const qlinq_vpn_config_t *cfg,
                                 const char *resolved_server_ip,
                                 qlinq_vpn_os_network_state_t *state,
                                 char *err_buf, size_t err_cap);
-void qlinq_vpn_os_teardown_network(const qlinq_vpn_config_t *cfg,
+bool qlinq_vpn_os_teardown_network(const qlinq_vpn_config_t *cfg,
                                    const char *if_name,
                                    const char *resolved_server_ip,
                                    qlinq_vpn_os_network_state_t *state);
@@ -54,5 +58,6 @@ typedef struct {
 
 void qlinq_vpn_test_set_ifaces(const qlinq_vpn_test_iface_t *ifaces,
                                size_t count, bool enabled);
+void qlinq_vpn_test_set_resolve_delay_ms(uint32_t delay_ms);
 
 #endif /* QLINQ_VPN_OS_H */

@@ -175,8 +175,8 @@ fun MainScreen() {
     var showAppPicker by remember { mutableStateOf(false) }
 
     var running by remember { mutableStateOf(QlinqVpnService.running) }
-    var statusText by remember { mutableStateOf(if (QlinqVpnService.running) "connected" else "stopped") }
-    var feedback by remember { mutableStateOf<String?>(null) }
+    var statusText by remember { mutableStateOf(QlinqVpnService.currentStatus) }
+    var feedback by remember { mutableStateOf<String?>(QlinqVpnService.lastError) }
     var showKey by remember { mutableStateOf(false) }
     var telemetry by remember { mutableStateOf(TunnelTelemetry()) }
 
@@ -195,6 +195,9 @@ fun MainScreen() {
             IntentFilter(QlinqVpnService.ACTION_STATE),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        running = QlinqVpnService.running
+        statusText = QlinqVpnService.currentStatus
+        QlinqVpnService.lastError?.let { feedback = it }
         onDispose {
             runCatching { context.unregisterReceiver(receiver) }
         }
