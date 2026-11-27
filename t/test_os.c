@@ -13,7 +13,8 @@
 
 /* stub socket/ioctl so tests never touch host network devices */
 int __wrap_socket(int domain, int type, int protocol) {
-  assert(domain == AF_INET && type == SOCK_DGRAM && protocol == 0);
+  assert((domain == AF_INET || domain == AF_INET6) && type == SOCK_DGRAM &&
+         protocol == 0);
   return open("/dev/null", O_RDONLY | O_CLOEXEC);
 }
 
@@ -268,7 +269,43 @@ static void test_client_gateway_and_auto_server_route(void) {
   assert(!qlinq_vpn_os_setup_network(&cfg, "qvtest0", "198.51.100.1", &state,
                                      err, sizeof(err)));
   assert(state.applied == 0);
-  puts("ok 7 - client setup preserves physical server return route and gw_ip");
+
+  /* pre-existing physical host route in main must be reused and preserved */
+  snprintf(cfg.ext_if_or_gw, sizeof(cfg.ext_if_or_gw), "auto");
+  assert(setenv("QVPN_FAKE_EXACT_ROUTE", "198.51.100.1 via 192.0.2.1 dev wan0",
+                1) == 0);
+  assert(setenv("QVPN_FAIL_COMMAND",
+                "ip route add 198.51.100.1/32 via 192.0.2.1 dev wan0", 1) == 0);
+  memset(&state, 0, sizeof(state));
+  clear_log();
+  assert(qlinq_vpn_os_setup_network(&cfg, "qvtest0", "198.51.100.1", &state,
+                                    err, sizeof(err)));
+  assert(state.server_route_dst[0] == '\0');
+  clear_log();
+  assert(
+      qlinq_vpn_os_teardown_network(&cfg, "qvtest0", "198.51.100.1", &state));
+  assert(state.applied == 0);
+  /* teardown must not delete the pre-existing host route */
+  expect_log(
+      CLIENT_LAST_DELETE
+      "ip -6 rule delete priority 14138 table main "
+      "suppress_prefixlength 0\n"
+      "ip -6 route delete default dev qvtest0 table 42069\n"
+      "ip rule delete priority 14139 not fwmark 42069 table 42069\n"
+      "ip rule delete priority 14138 table main suppress_prefixlength "
+      "0\n"
+      "ip route delete default dev qvtest0 table 42069\n" CLIENT_LINK_DOWN
+          CLIENT_ADDR_DELETE);
+  assert(unsetenv("QVPN_FAIL_COMMAND") == 0);
+  assert(unsetenv("QVPN_FAKE_EXACT_ROUTE") == 0);
+
+  /* IPv6 server literal resolution must preserve usable AF_INET6 candidate */
+  char resolved6[128] = {0};
+  struct sockaddr_storage ss6;
+  assert(qlinq_vpn_os_resolve_host("[::1]", 4433, resolved6, &ss6, NULL));
+  assert(strcmp(resolved6, "::1") == 0 && ss6.ss_family == AF_INET6);
+  puts("ok 7 - client setup preserves physical server return route, reuses "
+       "existing host routes, and resolves IPv6");
 }
 
 static void test_default_route_parsing(void) {
@@ -330,6 +367,12 @@ int main(void) {
                "      exit 0\n"
                "    fi\n"
                "    exit 1\n"
+               "    ;;\n"
+               "  \"ip route show exact \"*|\"ip -6 route show exact \"*)\n"
+               "    if [ -n \"${QVPN_FAKE_EXACT_ROUTE-}\" ]; then\n"
+               "      printf '%b\\n' \"$QVPN_FAKE_EXACT_ROUTE\"\n"
+               "    fi\n"
+               "    exit 0\n"
                "    ;;\n"
                "esac\n"
                "printf '%s\\n' \"$command\" >> \"$QVPN_COMMAND_LOG\"\n"

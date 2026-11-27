@@ -1405,6 +1405,89 @@ static void test_dns_deadline_and_ios_async_cancel(void) {
       "ok 14 - stalled DNS honors handshake deadline and async iOS cancel\n");
 }
 
+static void test_ipv6_resolution_and_tunnel(uint16_t port) {
+  int probe6 = socket(AF_INET6, SOCK_DGRAM, 0);
+  if (probe6 < 0) {
+    printf("ok 15 - SKIP IPv6 resolution test (AF_INET6 unavailable)\n");
+    return;
+  }
+  struct sockaddr_in6 sin6;
+  memset(&sin6, 0, sizeof(sin6));
+  sin6.sin6_family = AF_INET6;
+  sin6.sin6_addr = in6addr_loopback;
+  if (bind(probe6, (const struct sockaddr *)&sin6, sizeof(sin6)) != 0) {
+    close(probe6);
+    printf("ok 15 - SKIP IPv6 resolution test (::1 not bindable)\n");
+    return;
+  }
+  close(probe6);
+
+  char num_ip[128] = {0};
+  struct sockaddr_storage ss;
+  assert(qlinq_vpn_os_resolve_host("[::1]", port, num_ip, &ss, NULL));
+  assert(strcmp(num_ip, "::1") == 0 && ss.ss_family == AF_INET6);
+  assert(qlinq_vpn_os_resolve_host("::1", port, num_ip, &ss, NULL));
+  assert(strcmp(num_ip, "::1") == 0 && ss.ss_family == AF_INET6);
+
+  /* IPv6-only hostname (when present in /etc/hosts) must preserve AF_INET6 */
+  if (qlinq_vpn_os_resolve_host("ip6-localhost", port, num_ip, &ss, NULL)) {
+    assert(ss.ss_family == AF_INET6 && strchr(num_ip, '%') == NULL);
+  }
+
+  uint8_t key[QLINQ_VPN_KEY_BYTES];
+  assert(qlinq_vpn_genkey(key));
+
+  rx_box_t srv_rx, cli_rx;
+  box_init(&srv_rx);
+  box_init(&cli_rx);
+
+  qlinq_vpn_config_t srv_cfg;
+  qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "::1");
+  srv_cfg.port = port;
+  srv_cfg.multipath = false;
+  srv_cfg.configure_os_network = false;
+  srv_cfg.tun_output = on_rx_packet;
+  srv_cfg.tun_output_user_data = &srv_rx;
+
+  char err[256] = {0};
+  qlinq_vpn_session_t *srv =
+      qlinq_vpn_session_start(&srv_cfg, err, sizeof(err));
+  assert(srv != NULL);
+  assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
+
+  qlinq_vpn_config_t cli_cfg;
+  qlinq_vpn_config_init(&cli_cfg, QLINQ_VPN_ROLE_CLIENT);
+  memcpy(cli_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(cli_cfg.server_host, sizeof(cli_cfg.server_host), "[::1]");
+  cli_cfg.port = port;
+  cli_cfg.multipath = false;
+  cli_cfg.configure_os_network = false;
+  cli_cfg.fwmark = 0;
+  cli_cfg.tun_output = on_rx_packet;
+  cli_cfg.tun_output_user_data = &cli_rx;
+
+  qlinq_vpn_session_t *cli =
+      qlinq_vpn_session_start(&cli_cfg, err, sizeof(err));
+  assert(cli != NULL);
+  assert(qlinq_vpn_session_wait_connected(cli, 5000, err, sizeof(err)));
+  assert(strcmp(qlinq_vpn_session_resolved_ip(cli), "::1") == 0);
+
+  uint8_t pkt[64];
+  size_t plen = build_ipv4_tcp_syn(pkt, 1460);
+  assert(qlinq_vpn_session_inject_packet(cli, pkt, plen));
+  assert(box_wait_count(&srv_rx, 1, 3000));
+  assert(qlinq_vpn_session_inject_packet(srv, pkt, plen));
+  assert(box_wait_count(&cli_rx, 1, 3000));
+
+  qlinq_vpn_session_destroy(cli);
+  qlinq_vpn_session_destroy(srv);
+  box_destroy(&cli_rx);
+  box_destroy(&srv_rx);
+  printf("ok 15 - IPv6 server candidate preservation and end-to-end tunnel\n");
+}
+
 int main(void) {
   test_keys_and_deterministic_mtls();
   test_packet_and_mss_clamping();
@@ -1427,5 +1510,6 @@ int main(void) {
   test_permanent_tls_failure_no_retry(29450);
   test_spoofed_source_busy_and_detached_tun(29451);
   test_dns_deadline_and_ios_async_cancel();
+  test_ipv6_resolution_and_tunnel(29452);
   return 0;
 }

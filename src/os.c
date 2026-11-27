@@ -244,6 +244,35 @@ void qlinq_vpn_test_set_resolve_delay_ms(uint32_t delay_ms) {
                         memory_order_relaxed);
 }
 
+static bool addrinfo_route_usable(const struct addrinfo *ai,
+                                  char numeric_ip[128]) {
+  if (!ai || !ai->ai_addr ||
+      (ai->ai_family != AF_INET && ai->ai_family != AF_INET6))
+    return false;
+  if (getnameinfo(ai->ai_addr, ai->ai_addrlen, numeric_ip, 128, NULL, 0,
+                  NI_NUMERICHOST) != 0 ||
+      strchr(numeric_ip, '%') != NULL)
+    return false;
+
+  int fd = socket(ai->ai_family, SOCK_DGRAM, 0);
+  if (fd < 0)
+    return false;
+  struct sockaddr_storage target;
+  memset(&target, 0, sizeof(target));
+  memcpy(&target, ai->ai_addr, ai->ai_addrlen);
+  if (ai->ai_family == AF_INET &&
+      ((struct sockaddr_in *)&target)->sin_port == 0)
+    ((struct sockaddr_in *)&target)->sin_port = htons(QLINQ_VPN_DEFAULT_PORT);
+  else if (ai->ai_family == AF_INET6 &&
+           ((struct sockaddr_in6 *)&target)->sin6_port == 0)
+    ((struct sockaddr_in6 *)&target)->sin6_port = htons(QLINQ_VPN_DEFAULT_PORT);
+
+  /* UDP connect checks kernel route availability without sending packets */
+  bool ok = connect(fd, (const struct sockaddr *)&target, ai->ai_addrlen) == 0;
+  close(fd);
+  return ok;
+}
+
 bool qlinq_vpn_os_resolve_host(const char *host, uint16_t port,
                                char numeric_ip[128],
                                struct sockaddr_storage *addr_out,
@@ -286,18 +315,30 @@ bool qlinq_vpn_os_resolve_host(const char *host, uint16_t port,
   if (getaddrinfo(clean, port_str, &hints, &res) != 0 || !res)
     return false;
 
-  /* prefer IPv4 when dual-stack so default v4 bind paths match */
-  const struct addrinfo *chosen = res;
+  /* preserve getaddrinfo preference order among route-usable candidates */
+  const struct addrinfo *chosen = NULL;
+  char candidate_ip[128] = {0};
   for (const struct addrinfo *it = res; it; it = it->ai_next) {
-    if (it->ai_family == AF_INET) {
+    if (addrinfo_route_usable(it, candidate_ip)) {
       chosen = it;
       break;
     }
   }
+  if (!chosen) {
+    for (const struct addrinfo *it = res; it; it = it->ai_next) {
+      if ((it->ai_family == AF_INET || it->ai_family == AF_INET6) &&
+          getnameinfo(it->ai_addr, it->ai_addrlen, candidate_ip,
+                      sizeof(candidate_ip), NULL, 0, NI_NUMERICHOST) == 0 &&
+          strchr(candidate_ip, '%') == NULL) {
+        chosen = it;
+        break;
+      }
+    }
+  }
 
-  bool ok = getnameinfo(chosen->ai_addr, chosen->ai_addrlen, numeric_ip, 128,
-                        NULL, 0, NI_NUMERICHOST) == 0;
+  bool ok = chosen != NULL;
   if (ok) {
+    snprintf(numeric_ip, 128, "%s", candidate_ip);
     if (addr_out) {
       memset(addr_out, 0, sizeof(*addr_out));
       memcpy(addr_out, chosen->ai_addr, chosen->ai_addrlen);
@@ -465,12 +506,15 @@ enum {
 };
 
 #ifdef __linux__
-static bool linux_route_get(const char *target_ip, bool ipv6, char *gw_out,
-                            size_t gw_cap, char *dev_out, size_t dev_cap) {
+static bool linux_query_route_cmd(char *const argv[], char *gw_out,
+                                  size_t gw_cap, char *dev_out, size_t dev_cap,
+                                  bool *non_empty_out) {
   if (gw_out && gw_cap)
     gw_out[0] = '\0';
   if (dev_out && dev_cap)
     dev_out[0] = '\0';
+  if (non_empty_out)
+    *non_empty_out = false;
   int pfd[2];
   if (pipe(pfd) != 0)
     return false;
@@ -491,14 +535,7 @@ static bool linux_route_get(const char *target_ip, bool ipv6, char *gw_out,
       if (devnull > 2)
         close(devnull);
     }
-    if (ipv6) {
-      char *const argv[] = {"ip", "-6", "route", "get", (char *)target_ip,
-                            NULL};
-      execvp(argv[0], argv);
-    } else {
-      char *const argv[] = {"ip", "route", "get", (char *)target_ip, NULL};
-      execvp(argv[0], argv);
-    }
+    execvp(argv[0], argv);
     _exit(127);
   }
   close(pfd[1]);
@@ -524,8 +561,10 @@ static bool linux_route_get(const char *target_ip, bool ipv6, char *gw_out,
     return false;
 
   char *save = NULL;
+  bool any_token = false;
   for (char *tok = strtok_r(buf, " \t\r\n", &save); tok;
        tok = strtok_r(NULL, " \t\r\n", &save)) {
+    any_token = true;
     if (strcmp(tok, "via") == 0) {
       char *val = strtok_r(NULL, " \t\r\n", &save);
       if (val && val[0] && gw_out && strlen(val) < gw_cap)
@@ -536,7 +575,37 @@ static bool linux_route_get(const char *target_ip, bool ipv6, char *gw_out,
         strcpy(dev_out, val);
     }
   }
+  if (non_empty_out)
+    *non_empty_out = any_token;
   return (gw_out && gw_out[0]) || (dev_out && dev_out[0]);
+}
+
+static bool linux_route_get(const char *target_ip, bool ipv6, char *gw_out,
+                            size_t gw_cap, char *dev_out, size_t dev_cap) {
+  if (ipv6) {
+    char *const argv[] = {"ip", "-6", "route", "get", (char *)target_ip, NULL};
+    return linux_query_route_cmd(argv, gw_out, gw_cap, dev_out, dev_cap, NULL);
+  }
+  char *const argv[] = {"ip", "route", "get", (char *)target_ip, NULL};
+  return linux_query_route_cmd(argv, gw_out, gw_cap, dev_out, dev_cap, NULL);
+}
+
+static bool linux_exact_route_get(const char *route_dst, bool ipv6,
+                                  char *gw_out, size_t gw_cap, char *dev_out,
+                                  size_t dev_cap) {
+  bool non_empty = false;
+  if (ipv6) {
+    char *const argv[] = {
+        "ip", "-6", "route", "show", "exact", (char *)route_dst, NULL};
+    (void)linux_query_route_cmd(argv, gw_out, gw_cap, dev_out, dev_cap,
+                                &non_empty);
+  } else {
+    char *const argv[] = {"ip",    "route",           "show",
+                          "exact", (char *)route_dst, NULL};
+    (void)linux_query_route_cmd(argv, gw_out, gw_cap, dev_out, dev_cap,
+                                &non_empty);
+  }
+  return non_empty;
 }
 
 static bool prepare_client_server_route(const qlinq_vpn_config_t *cfg,
@@ -569,6 +638,14 @@ static bool prepare_client_server_route(const qlinq_vpn_config_t *cfg,
     return true;
   }
 
+  char existing_gw[64] = {0};
+  char existing_dev[IFNAMSIZ] = {0};
+  bool have_exact = linux_exact_route_get(
+      state->server_route_dst, state->server_is_ipv6, existing_gw,
+      sizeof(existing_gw), existing_dev, sizeof(existing_dev));
+  bool exact_is_physical =
+      have_exact && (!if_name || strcmp(existing_dev, if_name) != 0);
+
   if (cfg->ext_if_or_gw[0] && strcmp(cfg->ext_if_or_gw, "auto") != 0) {
     struct in_addr gw4;
     struct in6_addr gw6;
@@ -579,6 +656,10 @@ static bool prepare_client_server_route(const qlinq_vpn_config_t *cfg,
                    "IPv4 gateway '%s' cannot route IPv6 server '%s'",
                    cfg->ext_if_or_gw, resolved_server_ip);
         return false;
+      }
+      if (exact_is_physical && strcmp(existing_gw, cfg->ext_if_or_gw) == 0) {
+        state->server_route_dst[0] = '\0';
+        return true;
       }
       snprintf(state->server_gw, sizeof(state->server_gw), "%s",
                cfg->ext_if_or_gw);
@@ -592,6 +673,10 @@ static bool prepare_client_server_route(const qlinq_vpn_config_t *cfg,
                    cfg->ext_if_or_gw, resolved_server_ip);
         return false;
       }
+      if (exact_is_physical && strcmp(existing_gw, cfg->ext_if_or_gw) == 0) {
+        state->server_route_dst[0] = '\0';
+        return true;
+      }
       snprintf(state->server_gw, sizeof(state->server_gw), "%s",
                cfg->ext_if_or_gw);
       return true;
@@ -602,8 +687,18 @@ static bool prepare_client_server_route(const qlinq_vpn_config_t *cfg,
                  cfg->ext_if_or_gw);
       return false;
     }
+    if (exact_is_physical && strcmp(existing_dev, cfg->ext_if_or_gw) == 0) {
+      state->server_route_dst[0] = '\0';
+      return true;
+    }
     snprintf(state->server_dev, sizeof(state->server_dev), "%s",
              cfg->ext_if_or_gw);
+    return true;
+  }
+
+  /* reuse pre-existing physical host route in main without taking ownership */
+  if (exact_is_physical) {
+    state->server_route_dst[0] = '\0';
     return true;
   }
 

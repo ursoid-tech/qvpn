@@ -135,6 +135,7 @@ class QlinqVpnService : VpnService() {
     }
 
     private fun recordNetwork(cm: ConnectivityManager, network: Network, lp: LinkProperties? = null) {
+        if (stopRequested || !running) return
         val props = lp ?: runCatching { cm.getLinkProperties(network) }.getOrNull() ?: return
         val ifname = props.interfaceName?.takeIf { it.isNotBlank() } ?: return
         val prev = ifaceByNetwork.put(network, ifname)
@@ -180,7 +181,7 @@ class QlinqVpnService : VpnService() {
         }
         networkByIface.clear()
         ifaceByNetwork.clear()
-        if (!enable) return
+        if (!enable || stopRequested || !running) return
 
         val uplinkReq = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -265,6 +266,7 @@ class QlinqVpnService : VpnService() {
             return
         }
 
+        if (stopRequested) return
         requestCellularForMultipath(multipath)
 
         val builder = Builder()
@@ -395,18 +397,26 @@ class QlinqVpnService : VpnService() {
         }
     }
 
-    private fun shutdown() {
+    private fun shutdown(emitStopped: Boolean = true) {
+        val wasActive = running || !stopRequested
         stopRequested = true
         running = false
         requestCellularForMultipath(false)
         operations.execute { QlinqVpnNative.stop() }
-        broadcastState(false, "stopped")
+        if (emitStopped && (wasActive || currentStatus != "failed")) {
+            broadcastState(false, "stopped")
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
-        shutdown()
+        if (running || !stopRequested) {
+            shutdown(emitStopped = true)
+        } else {
+            requestCellularForMultipath(false)
+            operations.execute { QlinqVpnNative.stop() }
+        }
         operations.execute { QlinqVpnNative.bindService(null, null) }
         super.onDestroy()
     }
