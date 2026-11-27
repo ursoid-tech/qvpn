@@ -83,7 +83,7 @@ qlinq-vpn-nm up office
 - `clients/ios/` — iOS / iPadOS SwiftUI + `NEPacketTunnelProvider` client
 - `deps/qlinq/` — Underlying QUIC + MPQUIC + FEC transport engine
 
-## Bibliography
+## Prior Art
 
 `qlinq-vpn` builds directly on the single-secret UX and mobile client patterns pioneered by the DSVPN ecosystem:
 
