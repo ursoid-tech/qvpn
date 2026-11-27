@@ -123,7 +123,13 @@ struct KeyImportView: View {
             }
             defer { url.stopAccessingSecurityScopedResource() }
             do {
-                let data = try Data(contentsOf: url)
+                let file = try FileHandle(forReadingFrom: url)
+                defer { try? file.close() }
+                let data = try file.read(upToCount: 4097) ?? Data()
+                guard data.count <= 4096 else {
+                    errorMessage = "Key file exceeds 4096 bytes"
+                    return
+                }
                 if data.count == 32 {
                     commitKey(Array(data))
                 } else if let str = String(data: data, encoding: .utf8) {

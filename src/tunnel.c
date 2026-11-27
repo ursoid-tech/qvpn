@@ -20,6 +20,7 @@
 #include <openssl/x509_vfy.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,7 +56,7 @@ struct qlinq_vpn_session {
   pthread_mutex_t mu;
   pthread_cond_t cv;
 
-  volatile int stop_flag;
+  atomic_bool stop_flag;
   qlinq_vpn_state_t state;
   char last_error[256];
   char resolved_ip[128];
@@ -257,6 +258,8 @@ static size_t json_append_fmt(char *buf, size_t cap, size_t off,
 
 size_t qlinq_vpn_format_stats_json(const qlinq_vpn_stats_t *st, char *buf,
                                    size_t cap) {
+  if (!buf)
+    cap = 0;
   if (!st) {
     if (buf && cap > 0)
       buf[0] = '\0';
@@ -324,7 +327,7 @@ bool qlinq_vpn_pq_parse(const char *s, qlinq_vpn_pq_t *out) {
 typedef struct {
   const qlinq_vpn_config_t *cfg;
   qlinq_vpn_session_t *session;
-  volatile int *ext_stop;
+  volatile sig_atomic_t *ext_stop;
   qlinq_vpn_credentials_t creds;
   qlinq_vpn_cert_override_t cert_override;
 
@@ -414,33 +417,34 @@ static int cert_override_cb(ptls_openssl_override_verify_certificate_t *_self,
   return ret;
 }
 
-static void bind_socket_to_if(int fd, int family, uint32_t ifindex,
+static bool bind_socket_to_if(int fd, int family, uint32_t ifindex,
                               const char *ifname) {
   if (!ifindex && (!ifname || !*ifname))
-    return;
+    return true;
 #if defined(__linux__) && defined(SO_BINDTODEVICE)
   char resolved[IFNAMSIZ] = {0};
   const char *dev = ifname;
   if ((!dev || !*dev) && if_indextoname(ifindex, resolved))
     dev = resolved;
-  if (dev && *dev)
-    (void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev,
-                     (socklen_t)strlen(dev));
   (void)family;
+  return dev && *dev &&
+         setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev,
+                    (socklen_t)strlen(dev) + 1U) == 0;
 #elif defined(__APPLE__) && defined(IP_BOUND_IF)
-  if (ifindex) {
-    if (family == AF_INET)
-      (void)setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex));
-    else if (family == AF_INET6)
-      (void)setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &ifindex,
-                       sizeof(ifindex));
-  }
   (void)ifname;
+  if (ifindex && family == AF_INET)
+    return setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex)) ==
+           0;
+  if (ifindex && family == AF_INET6)
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &ifindex,
+                      sizeof(ifindex)) == 0;
+  return false;
 #else
   (void)fd;
   (void)family;
   (void)ifindex;
   (void)ifname;
+  return false;
 #endif
 }
 
@@ -464,13 +468,20 @@ static bool host_open(void *ctx, transport_drive_path_t *path) {
   }
 
 #if defined(__linux__) && defined(SO_MARK)
-  if (rt->cfg->fwmark > 0 && rt->cfg->role == QLINQ_VPN_ROLE_CLIENT) {
-    uint32_t mark = rt->cfg->fwmark;
-    (void)setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));
+  if (!rt->test_only && rt->cfg->configure_os_network &&
+      rt->cfg->role == QLINQ_VPN_ROLE_CLIENT) {
+    uint32_t mark =
+        rt->cfg->fwmark ? rt->cfg->fwmark : QLINQ_VPN_DEFAULT_FWMARK;
+    if (setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) != 0) {
+      emit_log(rt, 2, "cannot mark VPN socket for route bypass: %s",
+               strerror(errno));
+      close(fd);
+      return false;
+    }
   }
 #endif
 
-  /* protect outbound UDP socket from Android VpnService routing loop */
+  /* protect outbound UDP socket from android VPN routing loop */
   if (rt->cfg->protect_fd) {
     if (rt->cfg->protect_fd(fd, rt->cfg->protect_user_data) != 0) {
       emit_log(rt, 2, "protect_fd failed for UDP socket %d", fd);
@@ -485,8 +496,14 @@ static bool host_open(void *ctx, transport_drive_path_t *path) {
   (void)transport_udp_enable_recv_ecn(fd, family);
   (void)transport_udp_enable_recv_pktinfo(fd, family);
 
-  if (path->interface_index || path->interface_name[0])
-    bind_socket_to_if(fd, family, path->interface_index, path->interface_name);
+  if ((path->interface_index || path->interface_name[0]) &&
+      !bind_socket_to_if(fd, family, path->interface_index,
+                         path->interface_name)) {
+    emit_log(rt, 2, "cannot bind VPN path to interface %s",
+             path->interface_name);
+    close(fd);
+    return false;
+  }
 
   if (bind(fd, (const struct sockaddr *)&path->local, path->local_len) != 0) {
     close(fd);
@@ -617,7 +634,9 @@ static uint64_t host_wall_ms(void *ctx) {
 }
 
 static void host_rand(void *buf, size_t sz) {
-  (void)RAND_bytes(buf, (int)sz);
+  /* abort if CSPRNG fails since callback cannot return an error */
+  if (sz > INT_MAX || RAND_bytes(buf, (int)sz) != 1)
+    abort();
 }
 
 static bool is_ascii_digit(char c) {
@@ -651,11 +670,11 @@ static bool is_virtual_or_loop_iface(const char *n) {
       /* IPsec and kernel encapsulation tunnels */
       "xfrm", "ipsec", "vti", "vxlan", "geneve", "gretap", "erspan", "gre",
       "ip6gre", "ip6tnl", "ipip", "sit", "gif", "stf",
-      /* Android 464XLAT duplicate paths and non-WAN cellular control bearers */
+      /* android 464XLAT duplicate paths and non-WAN cellular control bearers */
       "clat", "v4-", "r_rmnet", "ims", "oem", "epdg", "dummy",
-      /* Apple non-WAN peer-to-peer and companion interfaces */
+      /* apple non-WAN peer-to-peer and companion interfaces */
       "awdl", "llw", "anpi", "ipw", "bridge",
-      /* container, Kubernetes, and VM bridges */
+      /* container, kubernetes, and VM bridges */
       "docker", "br-", "veth", "virbr", "lxcbr", "lxdbr", "cni", "flannel",
       "cali", "cilium", "kube", "podman", "vmnet", "vboxnet", "ipvlan",
       "macvlan", "ifb"};
@@ -736,7 +755,8 @@ bool qlinq_vpn_iface_allowed(const qlinq_vpn_config_t *cfg,
   }
 
   if (cfg && cfg->uplink_count > 0) {
-    for (size_t i = 0; i < cfg->uplink_count; i++) {
+    for (size_t i = 0; i < cfg->uplink_count && i < QLINQ_VPN_MAX_UPLINKS;
+         i++) {
       if (strcmp(cfg->uplinks[i], ifname) == 0)
         return true;
     }
@@ -836,8 +856,12 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
   case TRANSPORT_EVENT_CONNECTED:
     if (rt->cfg->role == QLINQ_VPN_ROLE_CLIENT) {
       rt->active_conn = ev->conn;
-      (void)transport_send_auth(rt->transport, ev->conn, rt->creds.auth_token,
-                                sizeof(rt->creds.auth_token));
+      if (!transport_send_auth(rt->transport, ev->conn, rt->creds.auth_token,
+                               sizeof(rt->creds.auth_token))) {
+        rt->auth_failed = true;
+        update_state(rt, QLINQ_VPN_STATE_FAILED,
+                     "cannot send authentication request");
+      }
     }
     break;
 
@@ -847,7 +871,10 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
                 ev->auth.token_len == sizeof(rt->creds.auth_token) &&
                 CRYPTO_memcmp(ev->auth.token, rt->creds.auth_token,
                               sizeof(rt->creds.auth_token)) == 0;
-      (void)transport_respond_auth(rt->transport, ev->conn, ok);
+      if (!transport_respond_auth(rt->transport, ev->conn, ok)) {
+        transport_close_conn(rt->transport, ev->conn);
+        break;
+      }
       if (ok) {
         /* single-client VPN: latest authenticated session wins */
         if (rt->active_conn && rt->active_conn != ev->conn)
@@ -863,7 +890,7 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
     break;
 
   case TRANSPORT_EVENT_AUTH_COMPLETE:
-    if (rt->cfg->role == QLINQ_VPN_ROLE_CLIENT) {
+    if (rt->cfg->role == QLINQ_VPN_ROLE_CLIENT && ev->conn == rt->active_conn) {
       if (ev->auth.success) {
         rt->peer_ready = true;
         if (!rt->test_only)
@@ -877,7 +904,11 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
     break;
 
   case TRANSPORT_EVENT_OBJECT: {
-    if (!ev->object.data || ev->object.size == 0) {
+    if (!rt->peer_ready || ev->conn != rt->active_conn ||
+        ev->track_id.type != rt->track.type ||
+        ev->track_id.flags != rt->track.flags ||
+        strcmp(ev->track_id.name, rt->track.name) != 0 || !ev->object.data ||
+        ev->object.size == 0) {
       rt->dropped_packets++;
       break;
     }
@@ -956,11 +987,22 @@ static bool send_inner_packet(qlinq_vpn_runtime_t *rt, uint8_t *pkt,
 }
 
 static void drain_udp_socket(qlinq_vpn_runtime_t *rt, size_t slot_idx) {
-  qlinq_vpn_udp_slot_t *slot = &rt->sockets[slot_idx];
+  /* snapshot slot in case callbacks mutate socket array */
+  qlinq_vpn_udp_slot_t saved_slot = rt->sockets[slot_idx];
+  const qlinq_vpn_udp_slot_t *slot = &saved_slot;
   uint8_t buf[2048];
   uint8_t cmsg[128];
 
   for (unsigned iter = 0; iter < 64U; iter++) {
+    bool still_open = false;
+    for (size_t i = 0; i < rt->socket_count; i++) {
+      if (rt->sockets[i].id == slot->id && rt->sockets[i].fd == slot->fd) {
+        still_open = true;
+        break;
+      }
+    }
+    if (!still_open)
+      break;
     struct sockaddr_storage src;
     struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
     struct msghdr msg;
@@ -977,6 +1019,10 @@ static void drain_udp_socket(qlinq_vpn_runtime_t *rt, size_t slot_idx) {
       if (errno == EINTR)
         continue;
       break;
+    }
+    if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+      rt->dropped_packets++;
+      continue;
     }
     struct sockaddr_storage dst;
     uint32_t ifidx = 0;
@@ -1098,25 +1144,65 @@ static void sync_session_stats(qlinq_vpn_runtime_t *rt) {
   pthread_mutex_unlock(&rt->session->mu);
 }
 
-static int run_internal(const qlinq_vpn_config_t *cfg,
-                        qlinq_vpn_session_t *session, volatile int *ext_stop,
-                        bool test_only, uint32_t test_timeout_ms, char *err_buf,
-                        size_t err_cap) {
-  if (!cfg || cfg->mtu < QLINQ_VPN_MIN_MTU || cfg->mtu > QLINQ_VPN_MAX_MTU ||
-      cfg->port == 0) {
-    if (err_buf && err_cap)
-      snprintf(err_buf, err_cap, "invalid port or MTU configuration");
-    return -1;
+static bool config_valid(const qlinq_vpn_config_t *cfg, char *err_buf,
+                         size_t err_cap) {
+  bool valid =
+      cfg &&
+      (cfg->role == QLINQ_VPN_ROLE_CLIENT ||
+       cfg->role == QLINQ_VPN_ROLE_SERVER) &&
+      cfg->mtu >= QLINQ_VPN_MIN_MTU && cfg->mtu <= QLINQ_VPN_MAX_MTU &&
+      cfg->port != 0 && cfg->mode >= QLINQ_VPN_MODE_FIXEDRATE &&
+      cfg->mode <= QLINQ_VPN_MODE_RELIABLE && cfg->cc >= QLINQ_VPN_CC_BBR &&
+      cfg->cc <= QLINQ_VPN_CC_PICO && cfg->pq >= QLINQ_VPN_PQ_CLASSICAL &&
+      cfg->pq <= QLINQ_VPN_PQ_REQUIRE_HYBRID &&
+      cfg->uplink_count <= QLINQ_VPN_MAX_UPLINKS && cfg->borrowed_tun_fd >= -1;
+  if (valid) {
+#define TERMINATED(field) memchr(cfg->field, '\0', sizeof(cfg->field))
+    valid = TERMINATED(bind_ip) && TERMINATED(server_host) &&
+            TERMINATED(tun_name) && TERMINATED(local_tun_ip) &&
+            TERMINATED(remote_tun_ip) && TERMINATED(local_tun_ip6) &&
+            TERMINATED(remote_tun_ip6) && TERMINATED(ext_if_or_gw);
+#undef TERMINATED
+    for (size_t i = 0; valid && i < cfg->uplink_count; i++)
+      valid = cfg->uplinks[i][0] &&
+              memchr(cfg->uplinks[i], '\0', sizeof(cfg->uplinks[i]));
   }
+  if (!valid && err_buf && err_cap)
+    snprintf(err_buf, err_cap, "invalid VPN configuration");
+  return valid;
+}
+
+static int run_internal(const qlinq_vpn_config_t *cfg,
+                        qlinq_vpn_session_t *session,
+                        volatile sig_atomic_t *ext_stop, bool test_only,
+                        uint32_t test_timeout_ms, char *err_buf,
+                        size_t err_cap) {
+  if (err_buf && err_cap)
+    err_buf[0] = '\0';
+  if (!config_valid(cfg, err_buf, err_cap))
+    return -1;
 
   qlinq_vpn_runtime_t *rt = calloc(1, sizeof(*rt));
-  if (!rt)
+  if (!rt) {
+    if (!session && !test_only && cfg->close_borrowed_tun &&
+        cfg->borrowed_tun_fd >= 0)
+      close(cfg->borrowed_tun_fd);
+    if (err_buf && err_cap)
+      snprintf(err_buf, err_cap, "cannot allocate VPN runtime");
     return -1;
+  }
   rt->cfg = cfg;
   rt->session = session;
   rt->ext_stop = ext_stop;
   rt->tun_fd = -1;
   rt->test_only = test_only;
+  int rc = -1;
+  bool os_net_configured = false;
+  bool owns_tun = !session && !test_only && cfg->close_borrowed_tun &&
+                  cfg->borrowed_tun_fd >= 0;
+  qlinq_vpn_os_network_state_t net_state = {0};
+  if (!test_only && cfg->borrowed_tun_fd >= 0)
+    rt->tun_fd = cfg->borrowed_tun_fd;
 
   rt->track.type = MOQ_TRACK_DATA;
   snprintf(rt->track.name, sizeof(rt->track.name), "%s", QLINQ_VPN_TRACK_NAME);
@@ -1149,8 +1235,7 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
         snprintf(err_buf, err_cap, "cannot resolve server host '%s'",
                  cfg->server_host);
       update_state(rt, QLINQ_VPN_STATE_FAILED, "DNS resolution failed");
-      free(rt);
-      return -1;
+      goto cleanup;
     }
     rt->is_loopback_peer =
         (strcmp(remote_ip, "127.0.0.1") == 0 || strcmp(remote_ip, "::1") == 0);
@@ -1167,19 +1252,18 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
   if (!qlinq_vpn_credentials_create(cfg->key, cfg->role, san_hint, &rt->creds,
                                     err_buf, err_cap)) {
     update_state(rt, QLINQ_VPN_STATE_FAILED, "credential derivation failed");
-    free(rt);
-    return -1;
+    goto cleanup;
   }
-
-  int rc = -1;
-  bool os_net_configured = false;
-  bool owns_tun = false;
 
   if (!test_only) {
     if (cfg->borrowed_tun_fd >= 0) {
       rt->tun_fd = cfg->borrowed_tun_fd;
-      owns_tun = cfg->close_borrowed_tun;
-      (void)qlinq_vpn_os_set_nonblocking(rt->tun_fd);
+      if (!qlinq_vpn_os_set_nonblocking(rt->tun_fd)) {
+        if (err_buf && err_cap)
+          snprintf(err_buf, err_cap,
+                   "cannot configure borrowed TUN descriptor");
+        goto cleanup;
+      }
       if (cfg->tun_name[0] && strcmp(cfg->tun_name, "auto") != 0)
         snprintf(rt->tun_ifname, sizeof(rt->tun_ifname), "%.*s",
                  (int)(sizeof(rt->tun_ifname) - 1), cfg->tun_name);
@@ -1195,9 +1279,13 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
         goto cleanup;
       }
       owns_tun = true;
-      (void)qlinq_vpn_os_set_nonblocking(rt->tun_fd);
-      if (!qlinq_vpn_os_setup_network(cfg, rt->tun_ifname, remote_ip, err_buf,
-                                      err_cap)) {
+      if (!qlinq_vpn_os_set_nonblocking(rt->tun_fd)) {
+        if (err_buf && err_cap)
+          snprintf(err_buf, err_cap, "cannot configure TUN descriptor");
+        goto cleanup;
+      }
+      if (!qlinq_vpn_os_setup_network(cfg, rt->tun_ifname, remote_ip,
+                                      &net_state, err_buf, err_cap)) {
         update_state(rt, QLINQ_VPN_STATE_FAILED, "OS routing setup failed");
         goto cleanup;
       }
@@ -1298,8 +1386,6 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
   if (cfg->role == QLINQ_VPN_ROLE_CLIENT) {
     tcfg.remote_hosts[0] = remote_ip;
     tcfg.num_remote_hosts = 1;
-  } else {
-    update_state(rt, QLINQ_VPN_STATE_CONNECTED, "listening");
   }
 
   rt->transport = transport_drive_create(&tcfg);
@@ -1317,6 +1403,8 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
   rt->cert_override.super.cb = cert_override_cb;
   rt->cert_override.creds = &rt->creds;
   rt->transport->verifier.override_callback = &rt->cert_override.super;
+  if (cfg->role == QLINQ_VPN_ROLE_SERVER)
+    update_state(rt, QLINQ_VPN_STATE_CONNECTED, "listening");
 
   (void)qlinq_vpn_os_default_ext_if(rt->default_ifname);
 
@@ -1329,7 +1417,9 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
   uint64_t last_ifscan_ns = start_ns;
 
   while (1) {
-    if ((ext_stop && *ext_stop) || (session && session->stop_flag) ||
+    if ((ext_stop && *ext_stop) ||
+        (session &&
+         atomic_load_explicit(&session->stop_flag, memory_order_relaxed)) ||
         rt->auth_failed) {
       if (rt->auth_failed && err_buf && err_cap && !err_buf[0])
         snprintf(err_buf, err_cap, "peer authentication failed");
@@ -1354,7 +1444,7 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
 
     (void)transport_drive_tick(rt->transport, now);
 
-    /* drain injected packets from callback clients (e.g. iOS NEPacketFlow) */
+    /* drain injected packets from callback clients */
     if (session && rt->peer_ready &&
         transport_is_track_ready(rt->transport, &rt->track)) {
       bool sent_any = false;
@@ -1401,8 +1491,11 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     }
 
     struct pollfd pfds[TRANSPORT_MAX_PATHS + 2];
+    uint64_t polled_ids[TRANSPORT_MAX_PATHS];
+    size_t polled_socket_count = rt->socket_count;
     size_t nfds = 0;
     for (size_t i = 0; i < rt->socket_count; i++) {
+      polled_ids[i] = rt->sockets[i].id;
       pfds[nfds++] = (struct pollfd){.fd = rt->sockets[i].fd, .events = POLLIN};
     }
     int tun_pfd_idx = -1;
@@ -1436,10 +1529,14 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
         while (read(session->wake_fds[0], tmp, sizeof(tmp)) > 0) {
         }
       }
-      for (size_t i = 0; i < rt->socket_count; i++) {
-        if (i < (size_t)tun_pfd_idx || tun_pfd_idx < 0) {
-          if (pfds[i].revents & POLLIN)
-            drain_udp_socket(rt, i);
+      for (size_t i = 0; i < polled_socket_count; i++) {
+        if (pfds[i].revents & POLLIN) {
+          for (size_t j = 0; j < rt->socket_count; j++) {
+            if (rt->sockets[j].id == polled_ids[i]) {
+              drain_udp_socket(rt, j);
+              break;
+            }
+          }
         }
       }
       if (tun_pfd_idx >= 0 && (pfds[tun_pfd_idx].revents & POLLIN)) {
@@ -1456,6 +1553,11 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
         (void)transport_publish_flush(rt->transport);
         (void)transport_drive_tick(rt->transport, mono_ns());
       }
+    } else if (prc < 0 && errno != EINTR) {
+      if (err_buf && err_cap)
+        snprintf(err_buf, err_cap, "poll failed: %s", strerror(errno));
+      rc = -1;
+      break;
     }
   }
 
@@ -1469,25 +1571,31 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
   }
 
 cleanup:
+  rt->peer_ready = false;
+  sync_session_stats(rt);
   if (rt->transport) {
     transport_destroy(rt->transport);
     rt->transport = NULL;
   }
   for (size_t i = 0; i < rt->socket_count; i++)
     close(rt->sockets[i].fd);
-  if (os_net_configured)
-    qlinq_vpn_os_teardown_network(cfg, rt->tun_ifname, remote_ip);
+  if (os_net_configured || net_state.applied)
+    qlinq_vpn_os_teardown_network(cfg, rt->tun_ifname, remote_ip, &net_state);
   if (owns_tun && rt->tun_fd >= 0)
     close(rt->tun_fd);
   if (rc == 0)
     update_state(rt, QLINQ_VPN_STATE_STOPPED, "stopped");
+  else
+    update_state(rt, QLINQ_VPN_STATE_FAILED,
+                 err_buf && err_cap && err_buf[0] ? err_buf : "session failed");
   qlinq_vpn_credentials_destroy(&rt->creds);
   free(rt);
   return rc;
 }
 
-int qlinq_vpn_run(const qlinq_vpn_config_t *cfg, volatile int *stop_flag,
-                  char *err_buf, size_t err_cap) {
+int qlinq_vpn_run(const qlinq_vpn_config_t *cfg,
+                  volatile sig_atomic_t *stop_flag, char *err_buf,
+                  size_t err_cap) {
   return run_internal(cfg, NULL, stop_flag, false, 0, err_buf, err_cap);
 }
 
@@ -1506,51 +1614,88 @@ static void *session_worker(void *arg) {
   qlinq_vpn_session_t *s = arg;
   char err[256] = {0};
   int rc = run_internal(&s->cfg, s, NULL, false, 0, err, sizeof(err));
-  if (rc != 0 && err[0]) {
+  if (s->cfg.close_borrowed_tun && s->cfg.borrowed_tun_fd >= 0)
+    close(s->cfg.borrowed_tun_fd);
+  if (rc != 0) {
     pthread_mutex_lock(&s->mu);
+    bool notify = s->state != QLINQ_VPN_STATE_FAILED;
     if (!s->last_error[0])
-      snprintf(s->last_error, sizeof(s->last_error), "%s", err);
+      snprintf(s->last_error, sizeof(s->last_error), "%s",
+               err[0] ? err : "session failed");
     s->state = QLINQ_VPN_STATE_FAILED;
     pthread_cond_broadcast(&s->cv);
     pthread_mutex_unlock(&s->mu);
+    if (notify && s->cfg.state_cb)
+      s->cfg.state_cb(QLINQ_VPN_STATE_FAILED, s->last_error,
+                      s->cfg.state_user_data);
   }
   return NULL;
 }
 
 qlinq_vpn_session_t *qlinq_vpn_session_start(const qlinq_vpn_config_t *cfg,
                                              char *err_buf, size_t err_cap) {
-  if (!cfg)
+  if (err_buf && err_cap)
+    err_buf[0] = '\0';
+  if (!config_valid(cfg, err_buf, err_cap))
     return NULL;
   qlinq_vpn_session_t *s = calloc(1, sizeof(*s));
-  if (!s)
-    return NULL;
-  s->cfg = *cfg;
-  s->wake_fds[0] = -1;
-  s->wake_fds[1] = -1;
-  if (pipe(s->wake_fds) != 0) {
-    free(s);
+  if (!s) {
     if (err_buf && err_cap)
-      snprintf(err_buf, err_cap, "pipe failed: %s", strerror(errno));
+      snprintf(err_buf, err_cap, "cannot allocate VPN session");
     return NULL;
   }
-  (void)qlinq_vpn_os_set_nonblocking(s->wake_fds[0]);
-  (void)qlinq_vpn_os_set_nonblocking(s->wake_fds[1]);
-  pthread_mutex_init(&s->mu, NULL);
-  pthread_cond_init(&s->cv, NULL);
+  s->cfg = *cfg;
+  atomic_init(&s->stop_flag, false);
+  s->wake_fds[0] = -1;
+  s->wake_fds[1] = -1;
+  if (pthread_mutex_init(&s->mu, NULL) != 0) {
+    if (err_buf && err_cap)
+      snprintf(err_buf, err_cap, "pthread_mutex_init failed");
+    OPENSSL_cleanse(s, sizeof(*s));
+    free(s);
+    return NULL;
+  }
+  if (pthread_cond_init(&s->cv, NULL) != 0) {
+    if (err_buf && err_cap)
+      snprintf(err_buf, err_cap, "pthread_cond_init failed");
+    pthread_mutex_destroy(&s->mu);
+    OPENSSL_cleanse(s, sizeof(*s));
+    free(s);
+    return NULL;
+  }
+  if (pipe(s->wake_fds) != 0) {
+    if (err_buf && err_cap)
+      snprintf(err_buf, err_cap, "pipe failed: %s", strerror(errno));
+    goto fail;
+  }
+  for (size_t i = 0; i < 2; i++) {
+    if (!qlinq_vpn_os_set_nonblocking(s->wake_fds[i]) ||
+        fcntl(s->wake_fds[i], F_SETFD, FD_CLOEXEC) != 0) {
+      if (err_buf && err_cap)
+        snprintf(err_buf, err_cap, "cannot configure session wake pipe");
+      goto fail;
+    }
+  }
   s->state = QLINQ_VPN_STATE_STARTING;
 
   if (pthread_create(&s->thread, NULL, session_worker, s) != 0) {
-    close(s->wake_fds[0]);
-    close(s->wake_fds[1]);
-    pthread_cond_destroy(&s->cv);
-    pthread_mutex_destroy(&s->mu);
-    free(s);
     if (err_buf && err_cap)
       snprintf(err_buf, err_cap, "pthread_create failed");
-    return NULL;
+    goto fail;
   }
   s->thread_started = true;
   return s;
+
+fail:
+  if (s->wake_fds[0] >= 0)
+    close(s->wake_fds[0]);
+  if (s->wake_fds[1] >= 0)
+    close(s->wake_fds[1]);
+  pthread_cond_destroy(&s->cv);
+  pthread_mutex_destroy(&s->mu);
+  OPENSSL_cleanse(s, sizeof(*s));
+  free(s);
+  return NULL;
 }
 
 bool qlinq_vpn_session_wait_connected(qlinq_vpn_session_t *s,
@@ -1570,10 +1715,12 @@ bool qlinq_vpn_session_wait_connected(qlinq_vpn_session_t *s,
   pthread_mutex_lock(&s->mu);
   while (s->state == QLINQ_VPN_STATE_STARTING ||
          s->state == QLINQ_VPN_STATE_RECONNECTING) {
-    if (pthread_cond_timedwait(&s->cv, &s->mu, &dl) == ETIMEDOUT)
+    if (atomic_load_explicit(&s->stop_flag, memory_order_relaxed) ||
+        pthread_cond_timedwait(&s->cv, &s->mu, &dl) != 0)
       break;
   }
-  bool ok = (s->state == QLINQ_VPN_STATE_CONNECTED);
+  bool ok = s->state == QLINQ_VPN_STATE_CONNECTED &&
+            !atomic_load_explicit(&s->stop_flag, memory_order_relaxed);
   if (!ok && err_buf && err_cap) {
     snprintf(err_buf, err_cap, "%s",
              s->last_error[0] ? s->last_error : "connection timed out");
@@ -1587,7 +1734,10 @@ bool qlinq_vpn_session_inject_packet(qlinq_vpn_session_t *s, const uint8_t *pkt,
   if (!s || !pkt || len == 0 || len > QLINQ_VPN_MAX_PACKET_SIZE)
     return false;
   pthread_mutex_lock(&s->mu);
-  if (s->stop_flag || s->inject_count >= INJECT_RING_CAP) {
+  if (atomic_load_explicit(&s->stop_flag, memory_order_relaxed) ||
+      s->state == QLINQ_VPN_STATE_FAILED ||
+      s->state == QLINQ_VPN_STATE_STOPPED ||
+      s->inject_count >= INJECT_RING_CAP) {
     pthread_mutex_unlock(&s->mu);
     return false;
   }
@@ -1636,7 +1786,7 @@ void qlinq_vpn_session_stop(qlinq_vpn_session_t *s) {
   if (!s)
     return;
   pthread_mutex_lock(&s->mu);
-  s->stop_flag = 1;
+  atomic_store_explicit(&s->stop_flag, true, memory_order_relaxed);
   pthread_cond_broadcast(&s->cv);
   pthread_mutex_unlock(&s->mu);
   if (s->wake_fds[1] >= 0) {

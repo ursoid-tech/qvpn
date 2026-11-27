@@ -11,7 +11,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 NM_DIR = os.path.dirname(HERE)
 ROOT_DIR = os.path.abspath(os.path.join(NM_DIR, "..", ".."))
-QLINQ_VPN_BIN = os.path.join(ROOT_DIR, "qlinq-vpn")
+NM_TEST_SERVER_BIN = os.path.join(NM_DIR, "t", "test_nm_server")
 QLINQ_VPN_NM_BIN = os.path.join(NM_DIR, "qlinq-vpn-nm")
 NM_SERVICE_BIN = os.path.join(NM_DIR, "nm-qlinq-vpn-service")
 
@@ -61,6 +61,102 @@ def test_cli_keyfile_export(tmp):
     return key_path, cp["vpn-secrets"]["key"]
 
 
+def test_profile_safety(tmp, key_path):
+    base = [QLINQ_VPN_NM_BIN, "add", "safe", "--server", "203.0.113.10",
+            "--key", key_path]
+    existing = os.path.join(tmp, "existing.nmconnection")
+    with open(existing, "w") as f:
+        f.write("keep existing profile\n")
+    for path in (existing, os.path.join(tmp, "profile-link")):
+        if path != existing:
+            os.symlink(existing, path)
+        rc = subprocess.call(base + ["--write-keyfile", path],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert rc != 0, "export must refuse existing files and symlinks"
+        with open(existing) as f:
+            assert f.read() == "keep existing profile\n"
+    for option, value in (("--port", "4433x"), ("--port", "+4433"),
+                          ("--mtu", "1380x"), ("--dns", "invalid-dns"),
+                          ("--server", "host\nsetting=value"),
+                          ("--server", "a" * 256),
+                          ("--uplinks", "a,b,c,d,e"),
+                          ("--uplinks", "interface-name-too-long")):
+        output = os.path.join(tmp, "invalid.nmconnection")
+        rc = subprocess.call(base + [option, value, "--write-keyfile", output],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert rc != 0 and not os.path.exists(output), (option, value)
+    print("ok - safe profile export and strict argument validation")
+
+
+def test_structured_profile_add(tmp, key_path, key_b64):
+    if not shutil.which("dbus-daemon"):
+        print("ok - SKIP profile add test (dbus-daemon unavailable)")
+        return
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError:
+        print("ok - SKIP profile add test (Python GObject introspection unavailable)")
+        return
+    bus_proc = subprocess.Popen(
+        ["dbus-daemon", "--session", "--print-address=1", "--nofork"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = None
+    connection = None
+    try:
+        address = bus_proc.stdout.readline().strip()
+        connection = Gio.DBusConnection.new_for_address_sync(
+            address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+            Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+        connection.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "RequestName",
+            GLib.Variant("(su)", ("org.freedesktop.NetworkManager", 0)),
+            GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 1000, None)
+        xml = """<node><interface name="org.freedesktop.NetworkManager.Settings">
+          <method name="AddConnection"><arg type="a{sa{sv}}" direction="in"/>
+          <arg type="o" direction="out"/></method></interface></node>"""
+        info = Gio.DBusNodeInfo.new_for_xml(xml)
+        received = []
+
+        def add_connection(conn, sender, path, interface, method, params, invocation):
+            received.append(params.unpack()[0])
+            invocation.return_value(GLib.Variant(
+                "(o)", ("/org/freedesktop/NetworkManager/Settings/1",)))
+
+        connection.register_object("/org/freedesktop/NetworkManager/Settings",
+                                   info.interfaces[0], add_connection, None, None)
+        env = os.environ.copy()
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = address
+        proc = subprocess.Popen([
+            QLINQ_VPN_NM_BIN, "add", "office", "--server", "203.0.113.10",
+            "--key", key_path, "--dns", "1.1.1.1,2606:4700:4700::1111",
+            "--uplinks", "wlan0,wwan0", "--split-only"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 5
+        while proc.poll() is None and time.monotonic() < deadline:
+            GLib.MainContext.default().iteration(False)
+            time.sleep(0.01)
+        assert proc.poll() == 0, "structured profile creation failed or timed out"
+        assert len(received) == 1
+        settings = received[0]
+        assert settings["connection"]["type"] == "vpn"
+        assert settings["connection"]["autoconnect"] is False
+        assert settings["vpn"]["data"]["dns"] == "1.1.1.1,2606:4700:4700::1111"
+        assert settings["vpn"]["data"]["uplinks"] == "wlan0,wwan0"
+        assert settings["vpn"]["secrets"]["key"] == key_b64
+        assert settings["ipv4"]["never-default"] is True
+        assert settings["ipv6"]["never-default"] is True
+        print("ok - structured NetworkManager AddConnection preserves lists and secrets")
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if connection:
+            connection.close_sync(None)
+        bus_proc.terminate()
+        bus_proc.wait(timeout=3)
+
+
 def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
     if not shutil.which("dbus-daemon") or not shutil.which("gdbus"):
         print("ok 2 - SKIP D-Bus daemon test (dbus-daemon/gdbus not installed)")
@@ -75,6 +171,10 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
     )
     srv_proc = None
     svc_proc = None
+    srv_log_path = os.path.join(tmp, "server.log")
+    svc_log_path = os.path.join(tmp, "service.log")
+    srv_log = open(srv_log_path, "w")
+    svc_log = open(svc_log_path, "w")
     try:
         bus_addr = bus_proc.stdout.readline().strip()
         assert bus_addr, "failed to read dbus-daemon address"
@@ -82,17 +182,17 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
         env["DBUS_SESSION_BUS_ADDRESS"] = bus_addr
 
         srv_proc = subprocess.Popen(
-            [QLINQ_VPN_BIN, "--no-routes", "--no-multipath", "server", key_path, "127.0.0.1", str(port)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            [NM_TEST_SERVER_BIN, key_path, str(port)],
+            stdout=srv_log,
+            stderr=srv_log,
             env=env,
         )
 
         bus_name = "org.freedesktop.NetworkManager.qlinq-vpn.test"
         svc_proc = subprocess.Popen(
             [NM_SERVICE_BIN, "--session-bus", "--mock-tun", "--persist", "--bus-name", bus_name],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=svc_log,
+            stderr=svc_log,
             env=env,
         )
 
@@ -128,6 +228,15 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
             text=True,
         )
         assert "('vpn',)" in need_out, f"unexpected NeedSecrets output: {need_out}"
+        for key_setting in (
+                "{'data': <{'remote': '127.0.0.1', 'key-file': '" + key_path + "'}>}",
+                "{'data': <{'remote': '127.0.0.1'}>, 'secrets': <{'key': '" + key_path + "'}>}"):
+            need_out = subprocess.check_output([
+                "gdbus", "call", "--session", "--dest", bus_name,
+                "--object-path", "/org/freedesktop/NetworkManager/VPN/Plugin",
+                "--method", "org.freedesktop.NetworkManager.VPN.Plugin.NeedSecrets",
+                "{'vpn': " + key_setting + "}"], env=env, text=True)
+            assert "('vpn',)" in need_out, "service must not read profile-supplied key paths"
 
         conn_variant = (
             "{'vpn': {'data': <{'remote': '127.0.0.1', 'port': '" + str(port) + "', "
@@ -164,9 +273,25 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
                 started = True
                 break
             time.sleep(0.05)
-        assert started, "NM VPN plugin did not transition to STARTED (4)"
+        if not started:
+            with open(srv_log_path) as f:
+                server_log = f.read()
+            with open(svc_log_path) as f:
+                service_log = f.read()
+            raise AssertionError("NM VPN plugin did not transition to STARTED (4)\n"
+                                 + server_log + "\n" + service_log)
 
-        # Query GetStats via qlinq-vpn-nm status (--json and human-readable table)
+        # rejected replacement must preserve active connection
+        invalid_variant = conn_variant.replace("'port': '" + str(port) + "'",
+                                               "'port': '4433x'")
+        assert subprocess.call([
+            "gdbus", "call", "--session", "--dest", bus_name,
+            "--object-path", "/org/freedesktop/NetworkManager/VPN/Plugin",
+            "--method", "org.freedesktop.NetworkManager.VPN.Plugin.Connect",
+            invalid_variant], env=env, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL) != 0
+
+        # query stats via qlinq-vpn-nm status (--json and table)
         stats_json = subprocess.check_output(
             [QLINQ_VPN_NM_BIN, "status", "--session-bus", "--bus-name", bus_name, "--json"],
             env=env,
@@ -214,11 +339,16 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
                     p.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     p.kill()
+                    p.wait()
+        srv_log.close()
+        svc_log.close()
 
 
 def main():
     with tempfile.TemporaryDirectory(prefix="qlinq-vpn-nm-test-") as tmp:
         key_path, key_b64 = test_cli_keyfile_export(tmp)
+        test_profile_safety(tmp, key_path)
+        test_structured_profile_add(tmp, key_path, key_b64)
         test_dbus_plugin_lifecycle(tmp, key_path, key_b64)
 
 

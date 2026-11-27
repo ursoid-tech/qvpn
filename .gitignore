@@ -2,6 +2,10 @@
 /qlinq-vpn
 /libqlinq-vpn.a
 /libqlinq-vpn.a.tmp
+/.build-config
+/.build-config.tmp
+/deps/
+/t/test_os
 /t/test_core
 /clients/network-manager/nm-qlinq-vpn-service
 /clients/network-manager/qlinq-vpn-nm
@@ -14,6 +18,14 @@
 # Local keys and connection secrets
 *.key
 *.nmconnection
+*.keystore
+*.jks
+*.p12
+*.p8
+*.mobileprovision
+.env
+.env.*
+!.env.example
 
 # Android Gradle / NDK / CMake outputs
 clients/android/.gradle/

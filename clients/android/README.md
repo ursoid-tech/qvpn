@@ -16,6 +16,7 @@ Android `VpnService` client for `qlinq-vpn`, compiling the repository's shared C
 ```sh
 cd clients/android
 ./gradlew :app:assembleDebug
-# Single-ABI release APK:
+./gradlew :app:lintDebug
+# Single-ABI release APK (unsigned until signing is configured):
 ./gradlew :app:assembleRelease -Pabi=arm64-v8a
 ```

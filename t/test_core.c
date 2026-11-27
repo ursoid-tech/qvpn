@@ -4,12 +4,15 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <openssl/pem.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -122,6 +125,108 @@ static size_t build_ipv4_tcp_syn(uint8_t *out, uint16_t mss) {
   return 44;
 }
 
+static uint32_t ipv4_tcp_pseudo_sum(const uint8_t *pkt, size_t tcp_len) {
+  uint32_t pseudo = 6U + (uint32_t)tcp_len;
+  for (size_t i = 12; i < 20; i += 2)
+    pseudo += (uint32_t)((pkt[i] << 8) | pkt[i + 1]);
+  return pseudo;
+}
+
+static uint32_t ipv6_tcp_pseudo_sum(const uint8_t *pkt, size_t tcp_len) {
+  uint32_t pseudo = 6U + (uint32_t)tcp_len;
+  for (size_t i = 8; i < 40; i += 2)
+    pseudo += (uint32_t)((pkt[i] << 8) | pkt[i + 1]);
+  return pseudo;
+}
+
+static void test_packet_boundaries(void) {
+  uint8_t pkt[96], original[96], v4[64];
+  size_t v4_len = build_ipv4_tcp_syn(v4, 1460);
+
+  /* single NOP puts MSS on an odd checksum word boundary */
+  memcpy(pkt, v4, v4_len);
+  memmove(pkt + 41, pkt + 40, 4);
+  pkt[40] = 1;
+  memset(pkt + 45, 0, 3);
+  pkt[3] = 48;
+  pkt[32] = 0x70;
+  pkt[36] = pkt[37] = 0;
+  uint16_t checksum =
+      ones_complement_sum(pkt + 20, 28, ipv4_tcp_pseudo_sum(pkt, 28));
+  pkt[36] = (uint8_t)(checksum >> 8);
+  pkt[37] = (uint8_t)checksum;
+  assert(ones_complement_sum(pkt + 20, 28, ipv4_tcp_pseudo_sum(pkt, 28)) == 0);
+  qlinq_vpn_clamp_tcp_mss(pkt, 48, 1380);
+  assert(((pkt[43] << 8) | pkt[44]) == 1340);
+  assert(ones_complement_sum(pkt + 20, 28, ipv4_tcp_pseudo_sum(pkt, 28)) == 0);
+
+  /* IPv6 pseudo-header and 60-byte header budget */
+  memset(pkt, 0, sizeof(pkt));
+  pkt[0] = 0x60;
+  pkt[5] = 24;
+  pkt[6] = 6;
+  pkt[7] = 64;
+  assert(inet_pton(AF_INET6, "2001:db8::1", pkt + 8) == 1);
+  assert(inet_pton(AF_INET6, "2001:db8::2", pkt + 24) == 1);
+  memcpy(pkt + 40, v4 + 20, 24);
+  pkt[56] = pkt[57] = 0;
+  checksum = ones_complement_sum(pkt + 40, 24, ipv6_tcp_pseudo_sum(pkt, 24));
+  pkt[56] = (uint8_t)(checksum >> 8);
+  pkt[57] = (uint8_t)checksum;
+  assert(qlinq_vpn_ip_packet_version(pkt, 64) == 6);
+  qlinq_vpn_clamp_tcp_mss(pkt, 64, 1380);
+  assert(((pkt[62] << 8) | pkt[63]) == 1320);
+  assert(ones_complement_sum(pkt + 40, 24, ipv6_tcp_pseudo_sum(pkt, 24)) == 0);
+  assert(qlinq_vpn_ip_packet_len(pkt, 63) == 0);
+
+  /* leave IPv6 extension headers and fragments untouched */
+  memmove(pkt + 48, pkt + 40, 24);
+  memset(pkt + 40, 0, 8);
+  pkt[5] = 32;
+  pkt[6] = 0;
+  pkt[40] = 6;
+  memcpy(original, pkt, 72);
+  qlinq_vpn_clamp_tcp_mss(pkt, 72, 1280);
+  assert(memcmp(pkt, original, 72) == 0);
+  pkt[6] = 44;
+  pkt[43] = 1;
+  memcpy(original, pkt, 72);
+  qlinq_vpn_clamp_tcp_mss(pkt, 72, 1280);
+  assert(memcmp(pkt, original, 72) == 0);
+
+  static const uint16_t fragment_fields[] = {0x2000, 0x0001, 0x2001};
+  for (size_t i = 0; i < sizeof(fragment_fields) / sizeof(fragment_fields[0]);
+       i++) {
+    memcpy(pkt, v4, v4_len);
+    pkt[6] = (uint8_t)(fragment_fields[i] >> 8);
+    pkt[7] = (uint8_t)fragment_fields[i];
+    memcpy(original, pkt, v4_len);
+    qlinq_vpn_clamp_tcp_mss(pkt, v4_len, 1280);
+    assert(memcmp(pkt, original, v4_len) == 0);
+  }
+
+  /* truncated headers and malformed options must not mutate packets */
+  for (size_t len = 0; len < v4_len; len++) {
+    memcpy(pkt, v4, v4_len);
+    qlinq_vpn_clamp_tcp_mss(pkt, len, 1280);
+    assert(memcmp(pkt, v4, v4_len) == 0);
+  }
+  static const uint8_t bad_option_lengths[] = {0, 1, 5, 255};
+  for (size_t i = 0; i < sizeof(bad_option_lengths); i++) {
+    memcpy(pkt, v4, v4_len);
+    pkt[41] = bad_option_lengths[i];
+    memcpy(original, pkt, v4_len);
+    qlinq_vpn_clamp_tcp_mss(pkt, v4_len, 1280);
+    assert(memcmp(pkt, original, v4_len) == 0);
+  }
+  memcpy(pkt, v4, v4_len);
+  pkt[32] = 0xf0;
+  memcpy(original, pkt, v4_len);
+  qlinq_vpn_clamp_tcp_mss(pkt, v4_len, 1280);
+  assert(memcmp(pkt, original, v4_len) == 0);
+  printf("ok 7 - IPv6, fragment, TCP option, and checksum boundaries\n");
+}
+
 static void test_keys_and_deterministic_mtls(void) {
   uint8_t k1[QLINQ_VPN_KEY_BYTES];
   uint8_t parsed[QLINQ_VPN_KEY_BYTES];
@@ -134,8 +239,13 @@ static void test_keys_and_deterministic_mtls(void) {
   int fd = mkstemp(tmp_key);
   assert(fd >= 0);
   close(fd);
+  unlink(tmp_key);
 
   assert(qlinq_vpn_genkey_file(tmp_key, k1));
+  assert(!qlinq_vpn_genkey_file(tmp_key, parsed));
+  struct stat key_stat;
+  assert(stat(tmp_key, &key_stat) == 0);
+  assert((key_stat.st_mode & 0777) == 0600);
   assert(qlinq_vpn_load_key(tmp_key, parsed));
   assert(memcmp(k1, parsed, QLINQ_VPN_KEY_BYTES) == 0);
   unlink(tmp_key);
@@ -143,6 +253,29 @@ static void test_keys_and_deterministic_mtls(void) {
   qlinq_vpn_encode_base64(k1, b64);
   assert(qlinq_vpn_parse_key_text(b64, parsed));
   assert(memcmp(k1, parsed, QLINQ_VPN_KEY_BYTES) == 0);
+
+  /* reject existing symlinks and malformed or oversized key files */
+  assert(symlink("/dev/null", tmp_key) == 0);
+  assert(!qlinq_vpn_genkey_file(tmp_key, parsed));
+  unlink(tmp_key);
+  fd = open(tmp_key, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  assert(fd >= 0);
+  char oversized[200];
+  memset(oversized, ' ', sizeof(oversized));
+  memcpy(oversized, b64, strlen(b64));
+  oversized[sizeof(oversized) - 1] = '!';
+  assert(write(fd, oversized, sizeof(oversized)) == sizeof(oversized));
+  close(fd);
+  assert(!qlinq_vpn_load_key(tmp_key, parsed));
+  fd = open(tmp_key, O_WRONLY | O_TRUNC);
+  assert(fd >= 0);
+  char embedded_nul[48] = {0};
+  memcpy(embedded_nul, b64, strlen(b64));
+  embedded_nul[47] = '!';
+  assert(write(fd, embedded_nul, sizeof(embedded_nul)) == sizeof(embedded_nul));
+  close(fd);
+  assert(!qlinq_vpn_load_key(tmp_key, parsed));
+  unlink(tmp_key);
 
   qlinq_vpn_encode_hex(k1, QLINQ_VPN_KEY_BYTES, hex);
   assert(qlinq_vpn_parse_key_text(hex, parsed));
@@ -171,6 +304,22 @@ static void test_keys_and_deterministic_mtls(void) {
                                       &bad_c, err, sizeof(err)));
   assert(memcmp(srv_c.auth_token, bad_c.auth_token,
                 QLINQ_VPN_AUTH_TOKEN_BYTES) != 0);
+
+  FILE *cert_file = fopen(cli_c.cert_path, "r");
+  assert(cert_file);
+  X509 *cert = PEM_read_X509(cert_file, NULL, NULL, NULL);
+  fclose(cert_file);
+  assert(cert);
+  unsigned char *der = NULL;
+  int der_len = i2d_X509(cert, &der);
+  assert(der_len > 0);
+  assert(qlinq_vpn_credentials_verify_peer_der(&srv_c, der, (size_t)der_len));
+  assert(!qlinq_vpn_credentials_verify_peer_der(&cli_c, der, (size_t)der_len));
+  assert(!qlinq_vpn_credentials_verify_peer_der(&bad_c, der, (size_t)der_len));
+  assert(
+      !qlinq_vpn_credentials_verify_peer_der(&srv_c, der, (size_t)der_len - 1));
+  OPENSSL_free(der);
+  X509_free(cert);
 
   qlinq_vpn_credentials_destroy(&srv_c);
   qlinq_vpn_credentials_destroy(&cli_c);
@@ -224,6 +373,7 @@ static void test_tunnel_mode(qlinq_vpn_mode_t mode, uint16_t port) {
   qlinq_vpn_session_t *srv =
       qlinq_vpn_session_start(&srv_cfg, err, sizeof(err));
   assert(srv != NULL);
+  assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
 
   /* verify handshake test succeeds with valid key and fails with wrong key */
   if (mode == QLINQ_VPN_MODE_FIXEDRATE) {
@@ -327,6 +477,7 @@ static void test_ios_bridge(uint16_t port) {
   qlinq_vpn_session_t *srv =
       qlinq_vpn_session_start(&srv_cfg, err, sizeof(err));
   assert(srv != NULL);
+  assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
 
   char resolved[128] = {0};
   qlinq_vpn_ios_handle_t *ios =
@@ -366,7 +517,7 @@ static void test_iface_loop_filter(void) {
   qlinq_vpn_config_init(&cfg, QLINQ_VPN_ROLE_CLIENT);
   snprintf(cfg.tun_name, sizeof(cfg.tun_name), "corp0");
 
-  /* physical Wi-Fi, Ethernet, and non-looping "lo*" names allowed */
+  /* allow physical wifi, ethernet, and non-loopback "lo*" names */
   assert(qlinq_vpn_iface_allowed(&cfg, "vpn0", "eth0", "192.168.1.50", IFF_UP));
   assert(
       qlinq_vpn_iface_allowed(&cfg, "vpn0", "wlan0", "2001:db8::42", IFF_UP));
@@ -410,7 +561,7 @@ static void test_iface_loop_filter(void) {
   assert(!qlinq_vpn_iface_allowed(&cfg, "vpn0", "eth0", "fe80::1", IFF_UP));
   assert(!qlinq_vpn_iface_allowed(&cfg, "vpn0", "eth0", "192.168.1.50", 0));
 
-  /* L2/L3 VPNs, overlays, IPsec/XFRM, Android CLAT, Apple P2P, and bridges */
+  /* reject L2/L3 VPNs, overlays, IPsec/XFRM, CLAT, P2P, and bridges */
   static const char *const blocked[] = {"tun0",
                                         "utun4",
                                         "tap0",
@@ -473,6 +624,47 @@ static void test_iface_loop_filter(void) {
   printf("ok 5 - multipath interface loop and overlay filter\n");
 }
 
+static void on_failure_state(qlinq_vpn_state_t state, const char *detail,
+                             void *user_data) {
+  (void)detail;
+  if (state == QLINQ_VPN_STATE_FAILED)
+    (*(unsigned *)user_data)++;
+}
+
+static void test_session_validation_and_cleanup(void) {
+  qlinq_vpn_config_t cfg;
+  char err[256] = {0};
+  qlinq_vpn_config_init(&cfg, QLINQ_VPN_ROLE_CLIENT);
+  cfg.configure_os_network = false;
+  cfg.uplink_count = QLINQ_VPN_MAX_UPLINKS + 1;
+  assert(!qlinq_vpn_session_start(&cfg, err, sizeof(err)));
+  cfg.uplink_count = 0;
+  memset(cfg.server_host, 'x', sizeof(cfg.server_host));
+  assert(!qlinq_vpn_session_start(&cfg, err, sizeof(err)));
+  memset(cfg.server_host, 0, sizeof(cfg.server_host));
+  cfg.mode = (qlinq_vpn_mode_t)99;
+  assert(!qlinq_vpn_session_start(&cfg, err, sizeof(err)));
+  cfg.mode = QLINQ_VPN_MODE_FIXEDRATE;
+
+  int tun_pipe[2];
+  assert(pipe(tun_pipe) == 0);
+  cfg.borrowed_tun_fd = tun_pipe[0];
+  cfg.close_borrowed_tun = true;
+  unsigned failures = 0;
+  cfg.state_cb = on_failure_state;
+  cfg.state_user_data = &failures;
+  /* missing server host fails before TUN or credential init */
+  qlinq_vpn_session_t *s = qlinq_vpn_session_start(&cfg, err, sizeof(err));
+  assert(s);
+  assert(!qlinq_vpn_session_wait_connected(s, 5000, err, sizeof(err)));
+  qlinq_vpn_session_destroy(s);
+  assert(failures >= 1);
+  assert(fcntl(tun_pipe[0], F_GETFD) == -1 && errno == EBADF);
+  close(tun_pipe[1]);
+  printf("ok 6 - session validation, failure notification, and descriptor "
+         "cleanup\n");
+}
+
 int main(void) {
   test_keys_and_deterministic_mtls();
   test_packet_and_mss_clamping();
@@ -484,5 +676,7 @@ int main(void) {
          "reliable)\n");
   test_ios_bridge(29445);
   test_iface_loop_filter();
+  test_session_validation_and_cleanup();
+  test_packet_boundaries();
   return 0;
 }

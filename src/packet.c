@@ -70,9 +70,9 @@ void qlinq_vpn_clamp_tcp_mss(uint8_t *pkt, size_t len, uint16_t mtu) {
   if (ver == 4) {
     if (mtu <= 40)
       return;
-    /* skip non-initial IPv4 fragments */
+    /* skip fragmented IPv4 datagrams */
     uint16_t frag = (uint16_t)((pkt[6] << 8) | pkt[7]);
-    if ((frag & 0x1fffU) != 0)
+    if ((frag & 0x3fffU) != 0)
       return;
     if (pkt[9] != 6)
       return;
@@ -122,7 +122,13 @@ void qlinq_vpn_clamp_tcp_mss(uint8_t *pkt, size_t len, uint16_t mtu) {
       if (cur_mss > max_mss) {
         tcp[i + 2] = (uint8_t)(max_mss >> 8);
         tcp[i + 3] = (uint8_t)(max_mss & 0xffU);
-        update_tcp_csum_16(tcp + 16, cur_mss, max_mss);
+        /* byte-swap when MSS sits on an odd 16-bit checksum boundary */
+        uint16_t old_word = cur_mss, new_word = max_mss;
+        if (i & 1U) {
+          old_word = (uint16_t)((old_word << 8) | (old_word >> 8));
+          new_word = (uint16_t)((new_word << 8) | (new_word >> 8));
+        }
+        update_tcp_csum_16(tcp + 16, old_word, new_word);
       }
       return;
     }

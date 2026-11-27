@@ -21,6 +21,8 @@ object QlinqVpnNative {
 
     external fun isRunning(): Boolean
 
+    external fun callbackGeneration(): Long
+
     external fun test(
         server: String,
         port: Int,

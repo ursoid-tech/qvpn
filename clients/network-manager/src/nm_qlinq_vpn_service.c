@@ -1,5 +1,6 @@
 #include "qlinq_vpn.h"
 #include "os.h"
+#include "nm_settings.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -105,6 +106,7 @@ typedef struct {
   guint32 state;
   bool persist;
   bool mock_tun;
+  gint session_state;
 
   qlinq_vpn_config_t cfg;
   qlinq_vpn_session_t *session;
@@ -212,16 +214,11 @@ static bool extract_vpn_dicts(GVariant *connection, GVariant **data_out,
 
 static bool resolve_secret_key(GVariant *data_dict, GVariant *secrets_dict,
                                uint8_t key_out[QLINQ_VPN_KEY_BYTES]) {
+  (void)data_dict;
+  /* require inline key text so root service never opens user-supplied paths */
   const char *secret_str = dict_lookup_str(secrets_dict, "key");
-  if (secret_str && *secret_str && qlinq_vpn_load_key(secret_str, key_out))
-    return true;
-  const char *key_file = dict_lookup_str(data_dict, "key-file");
-  if (key_file && *key_file && qlinq_vpn_load_key(key_file, key_out))
-    return true;
-  const char *inline_key = dict_lookup_str(data_dict, "key");
-  if (inline_key && *inline_key && qlinq_vpn_load_key(inline_key, key_out))
-    return true;
-  return false;
+  return secret_str && *secret_str &&
+         qlinq_vpn_parse_key_text(secret_str, key_out);
 }
 
 static bool parse_nm_connection(nm_plugin_ctx_t *ctx, GVariant *connection,
@@ -232,6 +229,10 @@ static bool parse_nm_connection(nm_plugin_ctx_t *ctx, GVariant *connection,
   if (!extract_vpn_dicts(connection, &data_dict, &secrets_dict,
                          &never_default)) {
     snprintf(err_buf, err_cap, "missing vpn.data dictionary in NM connection");
+    if (data_dict)
+      g_variant_unref(data_dict);
+    if (secrets_dict)
+      g_variant_unref(secrets_dict);
     return false;
   }
 
@@ -242,8 +243,9 @@ static bool parse_nm_connection(nm_plugin_ctx_t *ctx, GVariant *connection,
 
   bool ok = false;
   const char *remote = dict_lookup_str(data_dict, "remote");
-  if (!remote || !*remote) {
-    snprintf(err_buf, err_cap, "missing vpn.data 'remote' server address");
+  if (!nm_valid_host(remote)) {
+    snprintf(err_buf, err_cap,
+             "missing or invalid vpn.data 'remote' server address");
     goto done;
   }
   snprintf(cfg.server_host, sizeof(cfg.server_host), "%s", remote);
@@ -255,22 +257,18 @@ static bool parse_nm_connection(nm_plugin_ctx_t *ctx, GVariant *connection,
 
   const char *port_s = dict_lookup_str(data_dict, "port");
   if (port_s && *port_s) {
-    unsigned long p = strtoul(port_s, NULL, 10);
-    if (p == 0 || p > 65535UL) {
+    if (!nm_parse_u16(port_s, 1, UINT16_MAX, &cfg.port)) {
       snprintf(err_buf, err_cap, "invalid port '%s'", port_s);
       goto done;
     }
-    cfg.port = (uint16_t)p;
   }
 
   const char *mtu_s = dict_lookup_str(data_dict, "mtu");
   if (mtu_s && *mtu_s) {
-    unsigned long m = strtoul(mtu_s, NULL, 10);
-    if (m < QLINQ_VPN_MIN_MTU || m > QLINQ_VPN_MAX_MTU) {
+    if (!nm_parse_u16(mtu_s, QLINQ_VPN_MIN_MTU, QLINQ_VPN_MAX_MTU, &cfg.mtu)) {
       snprintf(err_buf, err_cap, "invalid MTU '%s'", mtu_s);
       goto done;
     }
-    cfg.mtu = (uint16_t)m;
   }
 
   const char *local_ip = dict_lookup_str(data_dict, "local-ip");
@@ -318,28 +316,34 @@ static bool parse_nm_connection(nm_plugin_ctx_t *ctx, GVariant *connection,
     if (strcmp(mp_s, "no") == 0 || strcmp(mp_s, "false") == 0 ||
         strcmp(mp_s, "0") == 0 || strcmp(mp_s, "off") == 0)
       cfg.multipath = false;
-    else
+    else if (strcmp(mp_s, "yes") == 0 || strcmp(mp_s, "true") == 0 ||
+             strcmp(mp_s, "1") == 0 || strcmp(mp_s, "on") == 0)
       cfg.multipath = true;
-  }
-
-  const char *uplinks_s = dict_lookup_str(data_dict, "uplinks");
-  if (uplinks_s && *uplinks_s) {
-    char copy[128];
-    snprintf(copy, sizeof(copy), "%s", uplinks_s);
-    char *save = NULL;
-    for (char *tok = strtok_r(copy, ", ", &save);
-         tok && cfg.uplink_count < QLINQ_VPN_MAX_UPLINKS;
-         tok = strtok_r(NULL, ", ", &save)) {
-      snprintf(cfg.uplinks[cfg.uplink_count++], sizeof(cfg.uplinks[0]), "%s",
-               tok);
+    else {
+      snprintf(err_buf, err_cap, "invalid multipath toggle");
+      goto done;
     }
   }
 
+  const char *uplinks_s = dict_lookup_str(data_dict, "uplinks");
+  if (!nm_parse_uplinks(uplinks_s, &cfg)) {
+    snprintf(err_buf, err_cap, "invalid or too many uplink interfaces");
+    goto done;
+  }
+
   const char *dev_s = dict_lookup_str(data_dict, "dev");
+  if (dev_s && strlen(dev_s) >= IFNAMSIZ) {
+    snprintf(err_buf, err_cap, "TUN interface name is too long");
+    goto done;
+  }
   snprintf(cfg.tun_name, sizeof(cfg.tun_name), "%s",
            (dev_s && *dev_s) ? dev_s : "qlinqvpn%d");
 
   const char *dns_s = dict_lookup_str(data_dict, "dns");
+  if (dns_s && *dns_s && !nm_valid_dns(dns_s)) {
+    snprintf(err_buf, err_cap, "invalid DNS server list");
+    goto done;
+  }
   snprintf(ctx->dns_list, sizeof(ctx->dns_list), "%s",
            (dns_s && *dns_s) ? dns_s : "1.1.1.1,8.8.8.8");
 
@@ -442,6 +446,25 @@ static void publish_nm_ip_configs(nm_plugin_ctx_t *ctx) {
     g_variant_builder_add(&ip6, "{sv}", "prefix", g_variant_new_uint32(128U));
     g_variant_builder_add(&ip6, "{sv}", "never-default",
                           g_variant_new_boolean(ctx->never_default));
+    GVariantBuilder dns6;
+    g_variant_builder_init(&dns6, G_VARIANT_TYPE("aay"));
+    size_t dns6_n = 0;
+    snprintf(dns_copy, sizeof(dns_copy), "%s", ctx->dns_list);
+    save = NULL;
+    for (char *tok = strtok_r(dns_copy, ", ", &save); tok;
+         tok = strtok_r(NULL, ", ", &save)) {
+      struct in6_addr addr;
+      if (inet_pton(AF_INET6, tok, &addr) == 1) {
+        g_variant_builder_add_value(
+            &dns6,
+            g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, &addr, 16, 1));
+        dns6_n++;
+      }
+    }
+    if (dns6_n)
+      g_variant_builder_add(&ip6, "{sv}", "dns", g_variant_builder_end(&dns6));
+    else
+      g_variant_builder_clear(&dns6);
     (void)g_dbus_connection_emit_signal(
         ctx->conn, NULL, NM_DBUS_PATH_VPN_PLUGIN, NM_DBUS_INTERFACE_VPN_PLUGIN,
         "Ip6Config", g_variant_new("(a{sv})", &ip6), NULL);
@@ -457,6 +480,14 @@ static gboolean poll_session_status(gpointer user_data) {
 
   qlinq_vpn_stats_t st;
   qlinq_vpn_session_get_stats(ctx->session, &st);
+  gint session_state = g_atomic_int_get(&ctx->session_state);
+  if (session_state == QLINQ_VPN_STATE_FAILED ||
+      session_state == QLINQ_VPN_STATE_STOPPED) {
+    emit_failure(ctx, NM_VPN_FAILURE_CONNECT_FAILED);
+    ctx->poll_timer_id = 0;
+    teardown_tunnel(ctx, true);
+    return G_SOURCE_REMOVE;
+  }
 
   if (ctx->state == NM_VPN_STATE_STARTING) {
     if (st.connected) {
@@ -476,18 +507,33 @@ static gboolean poll_session_status(gpointer user_data) {
   return G_SOURCE_CONTINUE;
 }
 
+static void on_session_state(qlinq_vpn_state_t state, const char *detail,
+                             void *user_data) {
+  (void)detail;
+  nm_plugin_ctx_t *ctx = user_data;
+  g_atomic_int_set(&ctx->session_state, (gint)state);
+}
+
 static void start_connection_attempt(nm_plugin_ctx_t *ctx, GVariant *connection,
                                      GDBusMethodInvocation *invocation) {
-  if (ctx->session)
-    teardown_tunnel(ctx, true);
-
   char err[256] = {0};
-  if (!parse_nm_connection(ctx, connection, err, sizeof(err))) {
+  nm_plugin_ctx_t parsed = {0};
+  if (!parse_nm_connection(&parsed, connection, err, sizeof(err))) {
     g_dbus_method_invocation_return_dbus_error(
         invocation, "org.freedesktop.NetworkManager.VPN.Error.BadArguments",
         err);
     return;
   }
+
+  if (ctx->session)
+    teardown_tunnel(ctx, true);
+  ctx->cfg = parsed.cfg;
+  ctx->never_default = parsed.never_default;
+  memcpy(ctx->dns_list, parsed.dns_list, sizeof(ctx->dns_list));
+  OPENSSL_cleanse(&parsed.cfg, sizeof(parsed.cfg));
+  ctx->cfg.state_cb = on_session_state;
+  ctx->cfg.state_user_data = ctx;
+  g_atomic_int_set(&ctx->session_state, QLINQ_VPN_STATE_STARTING);
 
   if (ctx->mock_tun) {
     ctx->tun_fd = -1;

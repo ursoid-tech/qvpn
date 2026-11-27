@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <poll.h>
 #include <stdio.h>
@@ -27,8 +28,18 @@ bool qlinq_vpn_os_set_nonblocking(int fd) {
   return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+static bool valid_tun_name(const char *name) {
+  return !name || !*name ||
+         (strlen(name) < IFNAMSIZ && !strchr(name, '/') &&
+          strcmp(name, ".") != 0 && strcmp(name, "..") != 0);
+}
+
 #ifdef __linux__
 int qlinq_vpn_os_tun_create(char if_name[IFNAMSIZ], const char *wanted_name) {
+  if (!if_name || !valid_tun_name(wanted_name)) {
+    errno = EINVAL;
+    return -1;
+  }
   int fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
   if (fd < 0)
     return -1;
@@ -82,6 +93,10 @@ static int utun_open_unit(char if_name[IFNAMSIZ], unsigned int unit) {
 }
 
 int qlinq_vpn_os_tun_create(char if_name[IFNAMSIZ], const char *wanted_name) {
+  if (!if_name || !valid_tun_name(wanted_name)) {
+    errno = EINVAL;
+    return -1;
+  }
   unsigned int unit = 0;
   if (!wanted_name || !*wanted_name || strcmp(wanted_name, "auto") == 0) {
     for (unit = 0; unit < 32U; unit++) {
@@ -91,14 +106,25 @@ int qlinq_vpn_os_tun_create(char if_name[IFNAMSIZ], const char *wanted_name) {
     }
     return -1;
   }
-  if (sscanf(wanted_name, "utun%u", &unit) != 1) {
+  if (strncmp(wanted_name, "utun", 4) != 0 || !wanted_name[4] ||
+      strspn(wanted_name + 4, "0123456789") != strlen(wanted_name + 4)) {
     errno = EINVAL;
     return -1;
   }
-  return utun_open_unit(if_name, unit);
+  errno = 0;
+  unsigned long parsed_unit = strtoul(wanted_name + 4, NULL, 10);
+  if (errno || parsed_unit >= UINT_MAX) {
+    errno = EINVAL;
+    return -1;
+  }
+  return utun_open_unit(if_name, (unsigned int)parsed_unit);
 }
 #else
 int qlinq_vpn_os_tun_create(char if_name[IFNAMSIZ], const char *wanted_name) {
+  if (!if_name || !valid_tun_name(wanted_name)) {
+    errno = EINVAL;
+    return -1;
+  }
   char path[64];
   if (!wanted_name || !*wanted_name || strcmp(wanted_name, "auto") == 0) {
     for (unsigned int i = 0; i < 32U; i++) {
@@ -330,236 +356,208 @@ static int run_argv(char *const argv[], bool silent) {
     _exit(127);
   }
   int status = 0;
-  if (waitpid(pid, &status, 0) < 0)
+  pid_t waited;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited < 0)
     return -1;
   return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
-bool qlinq_vpn_os_setup_network(const qlinq_vpn_config_t *cfg,
-                                const char *if_name,
-                                const char *resolved_server_ip, char *err_buf,
-                                size_t err_cap) {
-  if (!cfg || !if_name || !*if_name)
-    return false;
-
-  char local6[64], remote6[64];
-  snprintf(local6, sizeof(local6), "%s", cfg->local_tun_ip6);
-  snprintf(remote6, sizeof(remote6), "%s", cfg->remote_tun_ip6);
-  if (!local6[0])
-    (void)qlinq_vpn_derive_ipv6_from_ipv4(cfg->local_tun_ip, local6);
-  if (!remote6[0])
-    (void)qlinq_vpn_derive_ipv6_from_ipv4(cfg->remote_tun_ip, remote6);
+enum {
+  NET_ADDR4 = 1U << 0,
+  NET_ADDR6 = 1U << 1,
+  NET_NAT = 1U << 2,
+  NET_FORWARD_OUT = 1U << 3,
+  NET_FORWARD_IN = 1U << 4,
+  NET_ROUTE4 = 1U << 5,
+  NET_RULE4 = 1U << 6,
+  NET_SUPPRESS4 = 1U << 7,
+  NET_ROUTE6 = 1U << 8,
+  NET_RULE6 = 1U << 9,
+  NET_SUPPRESS6 = 1U << 10
+};
 
 #ifdef __linux__
-  char peer6_cidr[80];
-  snprintf(peer6_cidr, sizeof(peer6_cidr), "%s/96", remote6);
-
-  if (qlinq_vpn_os_tun_set_mtu(if_name, cfg->mtu) != 0) {
-    if (err_buf && err_cap)
-      snprintf(err_buf, err_cap, "failed to set MTU %u on %s", cfg->mtu,
-               if_name);
+/* apply and revert exact per-session network changes */
+static bool change_network(const qlinq_vpn_config_t *cfg, const char *if_name,
+                           qlinq_vpn_os_network_state_t *state, bool add) {
+  char local6[64], remote6[80], mark[32], priority[32], suppress_priority[32];
+  snprintf(local6, sizeof(local6), "%s", cfg->local_tun_ip6);
+  if (!local6[0] && !qlinq_vpn_derive_ipv6_from_ipv4(cfg->local_tun_ip, local6))
     return false;
-  }
-
+  char peer6[64];
+  snprintf(peer6, sizeof(peer6), "%s", cfg->remote_tun_ip6);
+  if (!peer6[0] && !qlinq_vpn_derive_ipv6_from_ipv4(cfg->remote_tun_ip, peer6))
+    return false;
+  snprintf(remote6, sizeof(remote6), "%s/96", peer6);
+  uint32_t table = cfg->fwmark ? cfg->fwmark : QLINQ_VPN_DEFAULT_FWMARK;
+  snprintf(mark, sizeof(mark), "%u", table);
+  /* keep rule priority ahead of main table (32766) */
+  snprintf(suppress_priority, sizeof(suppress_priority), "%u",
+           10000U + table % 10000U * 2U);
+  snprintf(priority, sizeof(priority), "%u", 10001U + table % 10000U * 2U);
+  char *op = add ? "add" : "delete";
+  char *fwop = add ? "-A" : "-D";
   char *addr4[] = {"ip",   "addr",
-                   "add",  (char *)cfg->local_tun_ip,
+                   op,     (char *)cfg->local_tun_ip,
                    "peer", (char *)cfg->remote_tun_ip,
                    "dev",  (char *)if_name,
                    NULL};
-  char *addr6[] = {"ip",   "-6",       "addr", "add",           local6,
-                   "peer", peer6_cidr, "dev",  (char *)if_name, NULL};
-  char *link_up[] = {"ip", "link", "set", "dev", (char *)if_name, "up", NULL};
-
-  if (run_argv(addr4, false) != 0 || run_argv(link_up, false) != 0) {
-    if (err_buf && err_cap)
-      snprintf(err_buf, err_cap, "failed to configure IPv4 tunnel on %s",
-               if_name);
-    return false;
-  }
-  (void)run_argv(addr6, true);
-
-  if (cfg->role == QLINQ_VPN_ROLE_SERVER) {
-    char ext_if[64] = {0};
-    if (cfg->ext_if_or_gw[0] && strcmp(cfg->ext_if_or_gw, "auto") != 0)
-      snprintf(ext_if, sizeof(ext_if), "%s", cfg->ext_if_or_gw);
-    else
-      (void)qlinq_vpn_os_default_ext_if(ext_if);
-
-    char *fwd[] = {"sysctl", "-w", "net.ipv4.ip_forward=1", NULL};
-    (void)run_argv(fwd, true);
-
-    if (ext_if[0]) {
-      char *masq[] = {"iptables", "-t",          "nat",
-                      "-A",       "POSTROUTING", "-o",
-                      ext_if,     "-s",          (char *)cfg->remote_tun_ip,
-                      "-j",       "MASQUERADE",  NULL};
-      char *fwd_out[] = {"iptables", "-t", "filter",        "-A",
-                         "FORWARD",  "-i", (char *)if_name, "-o",
-                         ext_if,     "-j", "ACCEPT",        NULL};
-      char *fwd_in[] = {"iptables",
-                        "-t",
-                        "filter",
-                        "-A",
-                        "FORWARD",
-                        "-i",
-                        ext_if,
-                        "-o",
-                        (char *)if_name,
-                        "-m",
-                        "state",
-                        "--state",
-                        "RELATED,ESTABLISHED",
-                        "-j",
-                        "ACCEPT",
-                        NULL};
-      (void)run_argv(masq, true);
-      (void)run_argv(fwd_out, true);
-      (void)run_argv(fwd_in, true);
+  char *addr6[] = {"ip",    "-6",  "addr",          op,  local6, "peer",
+                   remote6, "dev", (char *)if_name, NULL};
+  char *nat[] = {"iptables",    "-t",          "nat",
+                 fwop,          "POSTROUTING", "-o",
+                 state->ext_if, "-s",          (char *)cfg->remote_tun_ip,
+                 "-j",          "MASQUERADE",  NULL};
+  char *fwd_out[] = {"iptables",    "-t", "filter",        fwop,
+                     "FORWARD",     "-i", (char *)if_name, "-o",
+                     state->ext_if, "-j", "ACCEPT",        NULL};
+  char *fwd_in[] = {"iptables",
+                    "-t",
+                    "filter",
+                    fwop,
+                    "FORWARD",
+                    "-i",
+                    state->ext_if,
+                    "-o",
+                    (char *)if_name,
+                    "-m",
+                    "state",
+                    "--state",
+                    "RELATED,ESTABLISHED",
+                    "-j",
+                    "ACCEPT",
+                    NULL};
+  char *rt4[] = {"ip",    "route", op,  "default", "dev", (char *)if_name,
+                 "table", mark,    NULL};
+  char *rl4[] = {"ip",     "rule", op,      "priority", priority, "not",
+                 "fwmark", mark,   "table", mark,       NULL};
+  char *sup4[] = {"ip",
+                  "rule",
+                  op,
+                  "priority",
+                  suppress_priority,
+                  "table",
+                  "main",
+                  "suppress_prefixlength",
+                  "0",
+                  NULL};
+  char *rt6[] = {"ip",    "-6", "route", op, "default", "dev", (char *)if_name,
+                 "table", mark, NULL};
+  char *rl6[] = {"ip",  "-6",     "rule", op,      "priority", priority,
+                 "not", "fwmark", mark,   "table", mark,       NULL};
+  char *sup6[] = {"ip",    "-6",       "rule",
+                  op,      "priority", suppress_priority,
+                  "table", "main",     "suppress_prefixlength",
+                  "0",     NULL};
+  struct {
+    unsigned int bit;
+    char **argv;
+    bool needed;
+  } commands[] = {
+      {NET_ADDR4, addr4, true},
+      {NET_ADDR6, addr6, cfg->block_ipv6_leak},
+      {NET_NAT, nat, cfg->role == QLINQ_VPN_ROLE_SERVER},
+      {NET_FORWARD_OUT, fwd_out, cfg->role == QLINQ_VPN_ROLE_SERVER},
+      {NET_FORWARD_IN, fwd_in, cfg->role == QLINQ_VPN_ROLE_SERVER},
+      {NET_ROUTE4, rt4, cfg->role == QLINQ_VPN_ROLE_CLIENT},
+      /* install main-table exceptions before routing traffic to TUN */
+      {NET_SUPPRESS4, sup4, cfg->role == QLINQ_VPN_ROLE_CLIENT},
+      {NET_RULE4, rl4, cfg->role == QLINQ_VPN_ROLE_CLIENT},
+      {NET_ROUTE6, rt6,
+       cfg->role == QLINQ_VPN_ROLE_CLIENT && cfg->block_ipv6_leak},
+      {NET_SUPPRESS6, sup6,
+       cfg->role == QLINQ_VPN_ROLE_CLIENT && cfg->block_ipv6_leak},
+      {NET_RULE6, rl6,
+       cfg->role == QLINQ_VPN_ROLE_CLIENT && cfg->block_ipv6_leak},
+  };
+  size_t count = sizeof(commands) / sizeof(commands[0]);
+  if (add) {
+    for (size_t i = 0; i < count; i++) {
+      if (!commands[i].needed)
+        continue;
+      if (run_argv(commands[i].argv, false) != 0)
+        return false;
+      state->applied |= commands[i].bit;
     }
   } else {
-    uint32_t mark = cfg->fwmark ? cfg->fwmark : QLINQ_VPN_DEFAULT_FWMARK;
-    char mark_str[32];
-    snprintf(mark_str, sizeof(mark_str), "%u", mark);
+    for (size_t i = count; i > 0;) {
+      --i;
+      if ((state->applied & commands[i].bit) &&
+          run_argv(commands[i].argv, true) == 0)
+        state->applied &= ~commands[i].bit;
+    }
+  }
+  return true;
+}
+#endif
 
-    char *rt4[] = {"ip",      "route",  "replace",
-                   "default", "dev",    (char *)if_name,
-                   "table",   mark_str, NULL};
-    char *rl4[] = {"ip",     "rule",  "add",    "not", "fwmark",
-                   mark_str, "table", mark_str, NULL};
-    char *sup4[] = {"ip",    "rule", "add",
-                    "table", "main", "suppress_prefixlength",
-                    "0",     NULL};
-    if (run_argv(rt4, false) != 0 || run_argv(rl4, false) != 0) {
+bool qlinq_vpn_os_setup_network(const qlinq_vpn_config_t *cfg,
+                                const char *if_name,
+                                const char *resolved_server_ip,
+                                qlinq_vpn_os_network_state_t *state,
+                                char *err_buf, size_t err_cap) {
+  (void)resolved_server_ip;
+  if (!cfg || !if_name || !*if_name || !state || state->applied)
+    return false;
+#ifdef __linux__
+  if (cfg->role == QLINQ_VPN_ROLE_SERVER) {
+    if (cfg->ext_if_or_gw[0] && strcmp(cfg->ext_if_or_gw, "auto") != 0)
+      snprintf(state->ext_if, sizeof(state->ext_if), "%s", cfg->ext_if_or_gw);
+    else if (!qlinq_vpn_os_default_ext_if(state->ext_if)) {
       if (err_buf && err_cap)
-        snprintf(err_buf, err_cap, "failed to configure policy routing rules");
+        snprintf(err_buf, err_cap,
+                 "cannot determine external interface; specify it explicitly");
       return false;
     }
-    (void)run_argv(sup4, true);
-
-    if (cfg->block_ipv6_leak) {
-      char *rt6[] = {"ip",      "-6",  "route",         "replace",
-                     "default", "dev", (char *)if_name, "table",
-                     mark_str,  NULL};
-      char *rl6[] = {"ip",     "-6",     "rule",  "add",    "not",
-                     "fwmark", mark_str, "table", mark_str, NULL};
-      char *sup6[] = {
-          "ip", "-6", "rule", "add", "table", "main", "suppress_prefixlength",
-          "0",  NULL};
-      (void)run_argv(rt6, true);
-      (void)run_argv(rl6, true);
-      (void)run_argv(sup6, true);
+    char *forward[] = {"sysctl", "-w", "net.ipv4.ip_forward=1", NULL};
+    if (run_argv(forward, false) != 0) {
+      if (err_buf && err_cap)
+        snprintf(err_buf, err_cap, "failed to enable IPv4 forwarding");
+      return false;
     }
   }
-  (void)resolved_server_ip;
-  return true;
-#elif defined(__APPLE__)
-  (void)qlinq_vpn_os_tun_set_mtu(if_name, cfg->mtu);
-  char *ifc4[] = {"ifconfig",
-                  (char *)if_name,
-                  (char *)cfg->local_tun_ip,
-                  (char *)cfg->remote_tun_ip,
-                  "up",
-                  NULL};
-  if (run_argv(ifc4, false) != 0) {
+  if (qlinq_vpn_os_tun_set_mtu(if_name, cfg->mtu) != 0) {
     if (err_buf && err_cap)
-      snprintf(err_buf, err_cap, "ifconfig failed on %s", if_name);
+      snprintf(err_buf, err_cap, "failed to set MTU on %s", if_name);
     return false;
   }
-  if (cfg->role == QLINQ_VPN_ROLE_CLIENT && resolved_server_ip &&
-      *resolved_server_ip) {
-    char gw[64] = {0};
-    if (cfg->ext_if_or_gw[0] && strcmp(cfg->ext_if_or_gw, "auto") != 0)
-      snprintf(gw, sizeof(gw), "%s", cfg->ext_if_or_gw);
-    else
-      (void)qlinq_vpn_os_default_gw(gw);
-    if (gw[0]) {
-      char *r_srv[] = {"route", "add", (char *)resolved_server_ip, gw, NULL};
-      (void)run_argv(r_srv, true);
-    }
-    char *r0[] = {"route", "add", "0/1", (char *)cfg->remote_tun_ip, NULL};
-    char *r1[] = {"route", "add", "128/1", (char *)cfg->remote_tun_ip, NULL};
-    (void)run_argv(r0, true);
-    (void)run_argv(r1, true);
+  if (!change_network(cfg, if_name, state, true)) {
+    if (err_buf && err_cap)
+      snprintf(err_buf, err_cap,
+               "failed to configure tunnel addresses, firewall, or IPv4/IPv6 "
+               "routes");
+    qlinq_vpn_os_teardown_network(cfg, if_name, resolved_server_ip, state);
+    return false;
+  }
+  char *up[] = {"ip", "link", "set", "dev", (char *)if_name, "up", NULL};
+  if (run_argv(up, false) != 0) {
+    if (err_buf && err_cap)
+      snprintf(err_buf, err_cap, "failed to bring up %s", if_name);
+    qlinq_vpn_os_teardown_network(cfg, if_name, resolved_server_ip, state);
+    return false;
   }
   return true;
 #else
-  (void)resolved_server_ip;
+  /* fail until dual-stack routing and exit NAT are supported on this OS */
   if (err_buf && err_cap)
-    snprintf(err_buf, err_cap, "automatic routing unsupported on this OS");
+    snprintf(err_buf, err_cap,
+             "automatic networking is currently supported only on Linux; "
+             "configure routing manually with --no-routes");
   return false;
 #endif
 }
 
 void qlinq_vpn_os_teardown_network(const qlinq_vpn_config_t *cfg,
                                    const char *if_name,
-                                   const char *resolved_server_ip) {
-  if (!cfg || !if_name || !*if_name)
+                                   const char *resolved_server_ip,
+                                   qlinq_vpn_os_network_state_t *state) {
+  (void)resolved_server_ip;
+  if (!cfg || !if_name || !*if_name || !state)
     return;
 #ifdef __linux__
-  if (cfg->role == QLINQ_VPN_ROLE_SERVER) {
-    char ext_if[64] = {0};
-    if (cfg->ext_if_or_gw[0] && strcmp(cfg->ext_if_or_gw, "auto") != 0)
-      snprintf(ext_if, sizeof(ext_if), "%s", cfg->ext_if_or_gw);
-    else
-      (void)qlinq_vpn_os_default_ext_if(ext_if);
-    if (ext_if[0]) {
-      char *masq[] = {"iptables", "-t",          "nat",
-                      "-D",       "POSTROUTING", "-o",
-                      ext_if,     "-s",          (char *)cfg->remote_tun_ip,
-                      "-j",       "MASQUERADE",  NULL};
-      char *fwd_out[] = {"iptables", "-t", "filter",        "-D",
-                         "FORWARD",  "-i", (char *)if_name, "-o",
-                         ext_if,     "-j", "ACCEPT",        NULL};
-      char *fwd_in[] = {"iptables",
-                        "-t",
-                        "filter",
-                        "-D",
-                        "FORWARD",
-                        "-i",
-                        ext_if,
-                        "-o",
-                        (char *)if_name,
-                        "-m",
-                        "state",
-                        "--state",
-                        "RELATED,ESTABLISHED",
-                        "-j",
-                        "ACCEPT",
-                        NULL};
-      (void)run_argv(masq, true);
-      (void)run_argv(fwd_out, true);
-      (void)run_argv(fwd_in, true);
-    }
-  } else {
-    uint32_t mark = cfg->fwmark ? cfg->fwmark : QLINQ_VPN_DEFAULT_FWMARK;
-    char mark_str[32];
-    snprintf(mark_str, sizeof(mark_str), "%u", mark);
-    char *rl4[] = {"ip", "rule", "delete", "table", mark_str, NULL};
-    char *sup4[] = {"ip",    "rule", "delete",
-                    "table", "main", "suppress_prefixlength",
-                    "0",     NULL};
-    char *rl6[] = {"ip", "-6", "rule", "delete", "table", mark_str, NULL};
-    char *sup6[] = {
-        "ip", "-6", "rule", "delete", "table", "main", "suppress_prefixlength",
-        "0",  NULL};
-    (void)run_argv(rl4, true);
-    (void)run_argv(sup4, true);
-    (void)run_argv(rl6, true);
-    (void)run_argv(sup6, true);
-  }
-  (void)resolved_server_ip;
-#elif defined(__APPLE__)
-  if (cfg->role == QLINQ_VPN_ROLE_CLIENT) {
-    if (resolved_server_ip && *resolved_server_ip) {
-      char *r_srv[] = {"route", "delete", (char *)resolved_server_ip, NULL};
-      (void)run_argv(r_srv, true);
-    }
-    char *r0[] = {"route", "delete", "0/1", NULL};
-    char *r1[] = {"route", "delete", "128/1", NULL};
-    (void)run_argv(r0, true);
-    (void)run_argv(r1, true);
-  }
-#else
-  (void)resolved_server_ip;
+  (void)change_network(cfg, if_name, state, false);
 #endif
 }

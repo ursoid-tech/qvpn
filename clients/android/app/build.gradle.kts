@@ -50,11 +50,12 @@ android {
     release {
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      signingConfig = if (System.getenv("QLINQ_VPN_KEYSTORE_PATH") != null) {
-        signingConfigs.getByName("release")
-      } else {
-        signingConfigs.getByName("debug")
-      }
+      // leave release unsigned without credentials; never fall back to debug key
+      signingConfig = if (
+        System.getenv("QLINQ_VPN_KEYSTORE_PATH") != null &&
+        System.getenv("QLINQ_VPN_KEYSTORE_PASSWORD") != null &&
+        System.getenv("QLINQ_VPN_KEY_ALIAS") != null
+      ) signingConfigs.getByName("release") else null
     }
   }
 

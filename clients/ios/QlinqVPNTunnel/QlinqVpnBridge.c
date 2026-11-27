@@ -31,7 +31,8 @@ qlinq_vpn_ios_handle_t *qlinq_vpn_ios_start(
     const char *server_host, uint16_t port, const uint8_t *key32,
     const char *mode_name, bool multipath, uint16_t mtu, const char *temp_dir,
     qlinq_vpn_ios_packet_cb cb, void *cb_ctx, char *err_buf, size_t err_cap) {
-  if (!server_host || !*server_host || !key32 || port == 0) {
+  if (!server_host || !*server_host || strlen(server_host) >= 256 || !key32 ||
+      port == 0) {
     if (err_buf && err_cap)
       snprintf(err_buf, err_cap, "invalid server or key parameters");
     return NULL;

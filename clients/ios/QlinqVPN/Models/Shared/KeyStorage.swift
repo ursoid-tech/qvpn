@@ -15,9 +15,13 @@ enum KeyStorage {
     }
 
     static func save(key: [UInt8], for profileID: UUID) -> Bool {
+        guard key.count == 32 else { return false }
         let data = Data(key)
         let base = query(for: profileID)
-        SecItemDelete(base as CFDictionary)
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        let status = SecItemUpdate(base as CFDictionary, attributes as CFDictionary)
+        if status == errSecSuccess { return true }
+        guard status == errSecItemNotFound else { return false }
         var addQuery = base
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly

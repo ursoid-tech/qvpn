@@ -29,12 +29,20 @@ bool qlinq_vpn_os_resolve_host(const char *host, uint16_t port,
 bool qlinq_vpn_os_default_gw(char gw_out[64]);
 bool qlinq_vpn_os_default_ext_if(char if_out[IFNAMSIZ]);
 
+/* tracks network changes applied by this session */
+typedef struct {
+  unsigned int applied;
+  char ext_if[64];
+} qlinq_vpn_os_network_state_t;
+
 bool qlinq_vpn_os_setup_network(const qlinq_vpn_config_t *cfg,
                                 const char *if_name,
-                                const char *resolved_server_ip, char *err_buf,
-                                size_t err_cap);
+                                const char *resolved_server_ip,
+                                qlinq_vpn_os_network_state_t *state,
+                                char *err_buf, size_t err_cap);
 void qlinq_vpn_os_teardown_network(const qlinq_vpn_config_t *cfg,
                                    const char *if_name,
-                                   const char *resolved_server_ip);
+                                   const char *resolved_server_ip,
+                                   qlinq_vpn_os_network_state_t *state);
 
 #endif /* QLINQ_VPN_OS_H */

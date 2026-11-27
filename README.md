@@ -1,96 +1,125 @@
 # qlinq-vpn
 
-`qlinq-vpn` is a minimal, zero-PKI QUIC VPN powered by [`qlinq`](deps/qlinq), combining single-key simplicity with multipath scheduling and forward error correction across Linux, macOS, BSD, Android, and iOS.
+`qlinq-vpn` is an experimental, single-secret QUIC VPN built on
+[`qlinq`](https://github.com/sleepybishop/qlinq). It combines mutual TLS 1.3,
+optional forward error correction, and multipath transport without manually
+managed certificates.
 
-## Features
 
-- **Single 32-Byte Secret (`vpn.key`)**: Server and clients share one 32-byte key (raw binary file, base64, or 64-char hex). `qlinq-vpn` deterministically derives ECDSA P-256 CA, server, and client identities via HKDF-SHA256 for mutual TLS 1.3 with cryptographic SPKI pinning, post-TLS token authentication, and optional `X25519MLKEM768` hybrid post-quantum key exchange.
-- **QUIC + Forward Error Correction**: Runs over `qlinq` with configurable delivery modes—`fixedrate` Reed-Solomon FEC (default), `datagram`, `rateless` RaptorQ FEC, or `reliable` streams—paired with BBR congestion control and automatic IPv4/IPv6 TCP SYN MSS clamping.
-- **Multipath Link Aggregation**: Dynamically schedules and fails over across up to four network interfaces (e.g. Wi-Fi + Cellular or dual WAN).
-- **Native Multi-Platform Clients**:
-  - **CLI & Exit Server (`./qlinq-vpn`)**: Single binary for Linux, macOS, and BSD with policy routing (`SO_MARK` / split routes) and server NAT setup.
-  - **Linux NetworkManager ([`clients/network-manager`](clients/network-manager))**: Native `org.freedesktop.NetworkManager.VPN.Plugin` D-Bus service (`nm-qlinq-vpn-service`) and profile CLI (`qlinq-vpn-nm`).
-  - **Android ([`clients/android`](clients/android))**: Kotlin / Jetpack Compose `VpnService` client building the shared C core in place via NDK CMake.
-  - **iOS ([`clients/ios`](clients/ios))**: SwiftUI app and `NEPacketTunnelProvider` Network Extension bridged directly to `libqlinq-vpn`.
+## Features and limits
 
-## Building
+- One random 32-byte key derives P-256 CA/client/server identities, SPKI pins,
+  and a post-TLS authentication token through HKDF-SHA256. Key input supports a
+  raw file, base64, or 64-character hex. Everyone holding the key can impersonate
+  either endpoint; rotate it everywhere to revoke access.
+- Four delivery modes: `fixedrate` Reed-Solomon FEC (default), `datagram`,
+  `rateless` RaptorQ FEC, and `reliable` streams. BBR is the default congestion
+  controller. Optional hybrid key exchange depends on the linked TLS backend.
+- Multipath discovery across up to four interfaces, with per-path telemetry.
+  `--uplink` filters additional discovered paths; the initial path follows the
+  OS route. It is not an exclusive egress-interface restriction.
+- IPv4 internet exit on Linux with `iproute2`, `iptables`, and IPv4 forwarding.
+  Default client setup routes native IPv6 into the tunnel to prevent default
+  IPv6 bypass; the server does **not** configure IPv6 internet forwarding/NAT.
+- One active client per server process. A newly authenticated client replaces
+  the previous client. Use a separate instance, key, tunnel addresses, and
+  routing configuration for independent peers.
+- The CLI manages default internet routes while preserving more-specific main
+  table routes (including LAN routes). It does not configure DNS or provide a
+  persistent kill switch. Android/iOS and NetworkManager manage DNS through
+  their platform APIs; those integrations still require real routing tests.
 
-Ensure `deps/qlinq` is initialized and built, then compile `qlinq-vpn`:
+## Build
+
+Install a C11 compiler, GNU Make, Git, Python 3, `pkg-config`, and OpenSSL 3
+headers/libraries. Linux NetworkManager integration additionally needs GLib/GIO
+headers. On Debian/Ubuntu, the build packages are `build-essential`, `git`,
+`python3`, `pkg-config`, `libssl-dev`, and optionally `libglib2.0-dev`.
+Tests also use `dbus`; `python3-gi` and `gir1.2-glib-2.0` enable the private-bus
+profile creation test. Clang is required for sanitizer checks.
 
 ```sh
+make bootstrap-deps
 make -j4
 make check
 ```
 
-For portable binaries intended to run across different CPU generations, pass `CODEC_TARGET=portable`:
+The bootstrap downloads a pinned transport revision and its pinned submodules.
+It preserves existing checkouts and rejects mismatched revisions or unexpected
+tracked edits. The transport applies its recorded Picotls patch when building.
+
+For binaries intended for different CPU generations, disable native codec
+optimization. Changing build flags automatically rebuilds affected objects:
 
 ```sh
-make CODEC_TARGET=portable -j4
+make CODEC_TARGET=portable -j4 check
+make CODEC_TARGET=portable check-sanitize
 ```
 
-## Quick Start
+NetworkManager binaries are built when GIO is available on Linux. Use
+`WITH_NM=0` for just the CLI/library. `make install` installs the CLI under
+`/usr/local/sbin` by default and supports `PREFIX` and `DESTDIR`.
 
-### 1. Generate a Shared Key
+Automatic CLI networking is supported on Linux. macOS and BSD callers must
+configure addresses, MTU, routing, DNS, and any exit NAT themselves using
+`--no-routes`; unsafe/incomplete automatic configuration is rejected. Native
+mobile build instructions: [Android](clients/android), [iOS](clients/ios).
+
+## Quick start (Linux)
+
+Generate a key at a new path. Existing files are preserved; the file is created
+with mode `0600`. Generation also prints the base64 secret, so protect terminal
+output and logs. Prefer key-file paths over inline secrets in shell commands.
 
 ```sh
 ./qlinq-vpn genkey vpn.key
 ```
 
-Prints the base64 key and public HKDF fingerprint for importing into mobile or NetworkManager profiles.
-
-### 2. Start an Exit Server
+Start an IPv4 exit server and connect a client using a securely copied key:
 
 ```sh
-# Listen on UDP 4433 (or 443 to blend with HTTP/3 QUIC)
+# UDP 4433 must be reachable on the server.
 sudo ./qlinq-vpn server vpn.key auto 4433
-```
 
-### 3. Connect from the CLI
-
-```sh
-# Verify QUIC + mTLS + token handshake (unprivileged, no TUN created)
+# Handshake check: unprivileged, without TUN or route changes.
 ./qlinq-vpn test vpn.key <server-host-or-ip> 4433
 
-# Connect full tunnel (default: fixedrate FEC + BBR + multipath)
+# Default internet routes through the tunnel; configure DNS separately.
 sudo ./qlinq-vpn client vpn.key <server-host-or-ip> 4433
 
-# Custom mode, explicit uplinks, and live per-path telemetry every 2s
+# Optional FEC mode, discovered uplinks, and telemetry every two seconds.
 sudo ./qlinq-vpn -M rateless -u wlan0 -u wwan0 -s 2000 client vpn.key <server-host-or-ip> 4433
 ```
 
-### 4. Connect via Linux NetworkManager
+Automatic setup requires network administration privileges and working IPv6
+routing support. Setup fails and rolls back if required routes/firewall commands
+fail. The server enables `net.ipv4.ip_forward`; that host-wide setting remains
+enabled after shutdown. Review the host firewall and forwarding policy before
+use. Avoid overlapping VPN instances using the default addresses and table.
+
+For Linux NetworkManager:
 
 ```sh
 sudo make -C clients/network-manager install
 sudo systemctl reload dbus NetworkManager
-
 sudo qlinq-vpn-nm add office \
-  --server <server-host-or-ip> \
-  --port 4433 \
-  --key ./vpn.key \
-  --mode fixedrate \
-  --multipath on
-
+  --server <server-host-or-ip> --port 4433 --key ./vpn.key \
+  --mode fixedrate --multipath on
 qlinq-vpn-nm up office
 ```
 
-## Repository Layout
+See the [NetworkManager README](clients/network-manager) for secret storage,
+profile export, and installation details. `add` creates a profile without
+silently deleting an existing profile.
 
-- `include/qlinq_vpn.h`, `src/` — Embeddable `libqlinq-vpn` C11 core and `qlinq-vpn` CLI/server
-- `t/` — Unit and end-to-end encrypted tunnel test suite
-- `clients/network-manager/` — Linux NetworkManager D-Bus plugin and `qlinq-vpn-nm` CLI
-- `clients/android/` — Android NDK + Jetpack Compose `VpnService` client
-- `clients/ios/` — iOS / iPadOS SwiftUI + `NEPacketTunnelProvider` client
-- `deps/qlinq/` — Underlying QUIC + MPQUIC + FEC transport engine
+## Prior art
 
-## Prior Art
+The single-secret workflow and client patterns draw on the DSVPN ecosystem:
 
-`qlinq-vpn` builds directly on the single-secret UX and mobile client patterns pioneered by the DSVPN ecosystem:
+1. Frank Denis (`jedisct1`), [DSVPN](https://github.com/jedisct1/dsvpn):
+   single-key workflow, IPv6 tunnel derivation, MSS clamping, and OS routing model.
+2. Frank Denis (`jedisct1`), [dsvpn-ios](https://github.com/jedisct1/dsvpn-ios):
+   Tuist layout, App Group Keychain storage, SwiftUI, and Packet Tunnel bridge.
+3. dongyuwei, [dsvpn-Android](https://github.com/dongyuwei/dsvpn-Android):
+   NDK build, socket protection, per-app whitelist, and handshake testing.
 
-1. Denis, F. (`jedisct1`). *DSVPN: A Dead Simple VPN*. <https://github.com/jedisct1/dsvpn> — Inspiration for the single 32-byte shared key workflow, deterministic `64:ff9b::/96` IPv6 tunnel derivation, in-place TCP SYN MSS clamping, and cross-platform OS routing model.
-2. Denis, F. (`jedisct1`). *dsvpn-ios: DSVPN Client for iOS*. <https://github.com/jedisct1/dsvpn-ios> — Reference for the Tuist project layout, App Group Keychain profile storage, SwiftUI interface, and `NEPacketTunnelProvider` C bridge in [`clients/ios`](clients/ios).
-3. dongyuwei. *dsvpn-Android: DSVPN Client for Android*. <https://github.com/dongyuwei/dsvpn-Android> — Reference for the in-place Android NDK CMake build, `VpnService.protect()` socket protection, per-app whitelist mode, and handshake test workflow in [`clients/android`](clients/android).
-
-## License
-
-[MIT](LICENSE)

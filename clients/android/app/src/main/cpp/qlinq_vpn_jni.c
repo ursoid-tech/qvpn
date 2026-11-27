@@ -1,5 +1,4 @@
-/* JNI bridge between QlinqVpnService (Kotlin) and the shared qlinq-vpn C core
- */
+/* JNI bridge between kotlin VPN service and shared C core */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -30,11 +29,19 @@
 
 static JavaVM *g_jvm;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t g_generation;
 static jobject g_service;
 static jmethodID g_protect_mid;
 static jmethodID g_state_mid;
 static qlinq_vpn_session_t *g_session;
 static char g_cache_dir[256];
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+  (void)reserved;
+  g_jvm = vm;
+  return JNI_VERSION_1_6;
+}
 
 static JNIEnv *get_jni_env(bool *did_attach) {
   *did_attach = false;
@@ -56,24 +63,25 @@ static JNIEnv *get_jni_env(bool *did_attach) {
 
 static int android_protect_socket(int fd, void *user_data) {
   (void)user_data;
-  pthread_mutex_lock(&g_mu);
-  jobject svc = g_service;
-  jmethodID mid = g_protect_mid;
-  pthread_mutex_unlock(&g_mu);
-
-  if (!svc || !mid)
-    return 0;
-
   bool attached = false;
   JNIEnv *env = get_jni_env(&attached);
   if (!env)
     return -1;
+  pthread_mutex_lock(&g_mu);
+  jobject svc = g_service ? (*env)->NewLocalRef(env, g_service) : NULL;
+  jmethodID mid = g_protect_mid;
+  pthread_mutex_unlock(&g_mu);
 
-  jboolean ok = (*env)->CallBooleanMethod(env, svc, mid, (jint)fd);
-  if ((*env)->ExceptionCheck(env)) {
-    (*env)->ExceptionClear(env);
-    ok = JNI_FALSE;
+  jboolean ok = JNI_TRUE; /* handshake tests can run without a VPN service */
+  if (svc && mid) {
+    ok = (*env)->CallBooleanMethod(env, svc, mid, (jint)fd);
+    if ((*env)->ExceptionCheck(env)) {
+      (*env)->ExceptionClear(env);
+      ok = JNI_FALSE;
+    }
   }
+  if (svc)
+    (*env)->DeleteLocalRef(env, svc);
   if (attached)
     (*g_jvm)->DetachCurrentThread(g_jvm);
   return ok == JNI_TRUE ? 0 : -1;
@@ -81,26 +89,29 @@ static int android_protect_socket(int fd, void *user_data) {
 
 static void android_on_state(qlinq_vpn_state_t st, const char *detail,
                              void *user_data) {
-  (void)user_data;
-  pthread_mutex_lock(&g_mu);
-  jobject svc = g_service;
-  jmethodID mid = g_state_mid;
-  pthread_mutex_unlock(&g_mu);
-
-  if (!svc || !mid)
-    return;
-
   bool attached = false;
   JNIEnv *env = get_jni_env(&attached);
   if (!env)
     return;
+  pthread_mutex_lock(&g_mu);
+  jobject svc = (uintptr_t)user_data == g_generation && g_service
+                    ? (*env)->NewLocalRef(env, g_service)
+                    : NULL;
+  jmethodID mid = g_state_mid;
+  pthread_mutex_unlock(&g_mu);
 
-  jstring jdetail = (*env)->NewStringUTF(env, detail ? detail : "");
-  (*env)->CallVoidMethod(env, svc, mid, (jint)st, jdetail);
-  if ((*env)->ExceptionCheck(env))
-    (*env)->ExceptionClear(env);
-  if (jdetail)
-    (*env)->DeleteLocalRef(env, jdetail);
+  if (svc && mid) {
+    jstring jdetail = (*env)->NewStringUTF(env, detail ? detail : "");
+    if (jdetail) {
+      (*env)->CallVoidMethod(env, svc, mid, (jint)st, jdetail,
+                             (jlong)(uintptr_t)user_data);
+      (*env)->DeleteLocalRef(env, jdetail);
+    }
+    if ((*env)->ExceptionCheck(env))
+      (*env)->ExceptionClear(env);
+  }
+  if (svc)
+    (*env)->DeleteLocalRef(env, svc);
   if (attached)
     (*g_jvm)->DetachCurrentThread(g_jvm);
 }
@@ -143,7 +154,8 @@ JNIEXPORT void JNICALL Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_bindService(
     jclass cls = (*env)->GetObjectClass(env, svc);
     g_protect_mid = (*env)->GetMethodID(env, cls, "protect", "(I)Z");
     g_state_mid = (*env)->GetMethodID(env, cls, "onNativeState",
-                                      "(ILjava/lang/String;)V");
+                                      "(ILjava/lang/String;J)V");
+    (*env)->DeleteLocalRef(env, cls);
   }
   pthread_mutex_unlock(&g_mu);
 }
@@ -152,7 +164,8 @@ JNIEXPORT jint JNICALL Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_start(
     JNIEnv *env, jclass clazz, jint tun_fd, jbyteArray key_arr, jstring server,
     jint port, jstring delivery_mode, jboolean multipath, jint mtu) {
   (void)clazz;
-  if (!key_arr || !server || port <= 0 || port > 65535) {
+  if (tun_fd < 0 || !key_arr || !server || port <= 0 || port > 65535 ||
+      (*env)->GetStringUTFLength(env, server) >= 256) {
     if (tun_fd >= 0)
       close(tun_fd);
     return -1;
@@ -165,7 +178,9 @@ JNIEXPORT jint JNICALL Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_start(
     return -1;
   }
 
+  pthread_mutex_lock(&g_lifecycle_mu);
   pthread_mutex_lock(&g_mu);
+  uintptr_t generation = ++g_generation;
   qlinq_vpn_session_t *prev = g_session;
   g_session = NULL;
   pthread_mutex_unlock(&g_mu);
@@ -200,19 +215,24 @@ JNIEXPORT jint JNICALL Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_start(
   cfg.close_borrowed_tun = true;
   cfg.protect_fd = android_protect_socket;
   cfg.state_cb = android_on_state;
+  cfg.state_user_data = (void *)generation;
   cfg.log_cb = android_on_log;
 
   char err[256] = {0};
   qlinq_vpn_session_t *sess = qlinq_vpn_session_start(&cfg, err, sizeof(err));
   OPENSSL_cleanse(&cfg, sizeof(cfg));
   if (!sess) {
+    if (tun_fd >= 0)
+      close(tun_fd);
     LOGE("start failed: %s", err);
+    pthread_mutex_unlock(&g_lifecycle_mu);
     return -1;
   }
 
   pthread_mutex_lock(&g_mu);
   g_session = sess;
   pthread_mutex_unlock(&g_mu);
+  pthread_mutex_unlock(&g_lifecycle_mu);
   return 0;
 }
 
@@ -220,12 +240,26 @@ JNIEXPORT void JNICALL
 Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_stop(JNIEnv *env, jclass clazz) {
   (void)env;
   (void)clazz;
+  pthread_mutex_lock(&g_lifecycle_mu);
   pthread_mutex_lock(&g_mu);
+  ++g_generation;
   qlinq_vpn_session_t *sess = g_session;
   g_session = NULL;
   pthread_mutex_unlock(&g_mu);
   if (sess)
     qlinq_vpn_session_destroy(sess);
+  pthread_mutex_unlock(&g_lifecycle_mu);
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_callbackGeneration(JNIEnv *env,
+                                                                jclass clazz) {
+  (void)env;
+  (void)clazz;
+  pthread_mutex_lock(&g_mu);
+  jlong generation = (jlong)g_generation;
+  pthread_mutex_unlock(&g_mu);
+  return generation;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -243,7 +277,8 @@ JNIEXPORT jint JNICALL Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_test(
     JNIEnv *env, jclass clazz, jstring server, jint port, jbyteArray key_arr,
     jstring delivery_mode, jstring cache_dir) {
   (void)clazz;
-  if (!server || !key_arr || port <= 0 || port > 65535)
+  if (!server || !key_arr || port <= 0 || port > 65535 ||
+      (*env)->GetStringUTFLength(env, server) >= 256)
     return -1;
   if (cache_dir) {
     const char *cdir = (*env)->GetStringUTFChars(env, cache_dir, NULL);

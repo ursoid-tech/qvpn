@@ -15,6 +15,5 @@ Set `DEVELOPMENT_TEAM` and `OPENSSL_IOS_PREFIX` in `Project.swift` (or Xcode bui
 
 ```sh
 cd clients/ios
-make generate
-xcodebuild -workspace QlinqVPN.xcworkspace -scheme QlinqVPN -sdk iphoneos build
+make build OPENSSL_IOS_PREFIX=/absolute/path/to/ios-arm64-openssl
 ```

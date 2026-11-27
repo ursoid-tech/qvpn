@@ -38,19 +38,33 @@ bool qlinq_vpn_genkey(uint8_t key[QLINQ_VPN_KEY_BYTES]) {
 bool qlinq_vpn_genkey_file(const char *path,
                            uint8_t key_out[QLINQ_VPN_KEY_BYTES]) {
   uint8_t local[QLINQ_VPN_KEY_BYTES];
-  uint8_t *target = key_out ? key_out : local;
-  if (!path || !*path || !qlinq_vpn_genkey(target))
+  if (!path || !*path || !qlinq_vpn_genkey(local))
     return false;
 
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  /* never overwrite existing files or symlink targets */
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
   if (fd < 0) {
     OPENSSL_cleanse(local, sizeof(local));
     return false;
   }
-  ssize_t written = write(fd, target, QLINQ_VPN_KEY_BYTES);
-  int close_rc = close(fd);
+  size_t written = 0;
+  while (written < sizeof(local)) {
+    ssize_t n = write(fd, local + written, sizeof(local) - written);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    written += (size_t)n;
+  }
+  bool ok = written == sizeof(local) && fsync(fd) == 0;
+  if (close(fd) != 0)
+    ok = false;
+  if (ok && key_out)
+    memcpy(key_out, local, sizeof(local));
+  if (!ok)
+    (void)unlink(path);
   OPENSSL_cleanse(local, sizeof(local));
-  return written == (ssize_t)QLINQ_VPN_KEY_BYTES && close_rc == 0;
+  return ok;
 }
 
 void qlinq_vpn_encode_base64(const uint8_t key[QLINQ_VPN_KEY_BYTES],
@@ -147,17 +161,39 @@ bool qlinq_vpn_load_key(const char *file_or_text,
   if (!file_or_text || !*file_or_text || !key_out)
     return false;
 
-  int fd = open(file_or_text, O_RDONLY | O_CLOEXEC);
+  int fd = open(file_or_text, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd >= 0) {
     uint8_t buf[128];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+      close(fd);
+      return false;
+    }
+    size_t n = 0;
+    bool complete = false;
+    while (n < sizeof(buf)) {
+      ssize_t got = read(fd, buf + n, sizeof(buf) - n);
+      if (got < 0 && errno == EINTR)
+        continue;
+      if (got == 0) {
+        complete = true;
+        break;
+      }
+      if (got < 0)
+        break;
+      n += (size_t)got;
+    }
     close(fd);
-    if (n == (ssize_t)QLINQ_VPN_KEY_BYTES) {
+    if (!complete) {
+      OPENSSL_cleanse(buf, sizeof(buf));
+      return false;
+    }
+    if (n == QLINQ_VPN_KEY_BYTES) {
       memcpy(key_out, buf, QLINQ_VPN_KEY_BYTES);
       OPENSSL_cleanse(buf, sizeof(buf));
       return true;
     }
-    if (n > (ssize_t)QLINQ_VPN_KEY_BYTES) {
+    if (n > QLINQ_VPN_KEY_BYTES && !memchr(buf, '\0', n)) {
       buf[n] = '\0';
       bool ok = qlinq_vpn_parse_key_text((const char *)buf, key_out);
       OPENSSL_cleanse(buf, sizeof(buf));
@@ -204,8 +240,10 @@ bool qlinq_vpn_key_fingerprint(const uint8_t key[QLINQ_VPN_KEY_BYTES],
 static EVP_PKEY *derive_p256_key(const uint8_t master[QLINQ_VPN_KEY_BYTES],
                                  const char *label) {
   uint8_t seed[64];
-  if (!hkdf_expand_label(master, label, seed, sizeof(seed)))
+  if (!hkdf_expand_label(master, label, seed, sizeof(seed))) {
+    OPENSSL_cleanse(seed, sizeof(seed));
     return NULL;
+  }
 
   EC_GROUP *group = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1);
   BN_CTX *bn_ctx = BN_CTX_new();
@@ -255,6 +293,10 @@ static EVP_PKEY *derive_p256_key(const uint8_t master[QLINQ_VPN_KEY_BYTES],
   }
 
 cleanup:
+  if (params) {
+    for (OSSL_PARAM *param = params; param->key; param++)
+      OPENSSL_cleanse(param->data, param->data_size);
+  }
   OSSL_PARAM_free(params);
   OSSL_PARAM_BLD_free(bld);
   EVP_PKEY_CTX_free(from_ctx);
@@ -386,7 +428,8 @@ bool qlinq_vpn_credentials_create(const uint8_t master_key[QLINQ_VPN_KEY_BYTES],
                                   const char *peer_ip_hint,
                                   qlinq_vpn_credentials_t *out, char *err_buf,
                                   size_t err_cap) {
-  if (!master_key || !out) {
+  if (!master_key || !out ||
+      (role != QLINQ_VPN_ROLE_CLIENT && role != QLINQ_VPN_ROLE_SERVER)) {
     set_err(err_buf, err_cap, "invalid credential parameters");
     return false;
   }
@@ -395,6 +438,7 @@ bool qlinq_vpn_credentials_create(const uint8_t master_key[QLINQ_VPN_KEY_BYTES],
   if (!hkdf_expand_label(master_key, "qlinq-vpn-v1-auth-token", out->auth_token,
                          sizeof(out->auth_token))) {
     set_err(err_buf, err_cap, "HKDF auth token derivation failed");
+    qlinq_vpn_credentials_destroy(out);
     return false;
   }
 
@@ -402,6 +446,8 @@ bool qlinq_vpn_credentials_create(const uint8_t master_key[QLINQ_VPN_KEY_BYTES],
   if (!hkdf_expand_label(master_key, "qlinq-vpn-v1-cert-serials", serials,
                          sizeof(serials))) {
     set_err(err_buf, err_cap, "HKDF serial derivation failed");
+    OPENSSL_cleanse(serials, sizeof(serials));
+    qlinq_vpn_credentials_destroy(out);
     return false;
   }
 
@@ -463,7 +509,13 @@ bool qlinq_vpn_credentials_create(const uint8_t master_key[QLINQ_VPN_KEY_BYTES],
   const char *tmp_base = getenv("TMPDIR");
   if (!tmp_base || !*tmp_base)
     tmp_base = "/tmp";
-  snprintf(out->dir, sizeof(out->dir), "%s/qlinq-vpn-cred-XXXXXX", tmp_base);
+  int dir_len = snprintf(out->dir, sizeof(out->dir), "%s/qlinq-vpn-cred-XXXXXX",
+                         tmp_base);
+  if (dir_len < 0 || (size_t)dir_len >= sizeof(out->dir)) {
+    out->dir[0] = '\0';
+    set_err(err_buf, err_cap, "temporary directory path too long");
+    goto cleanup;
+  }
   if (!mkdtemp(out->dir)) {
     set_err(err_buf, err_cap, "failed to create secure temporary directory");
     out->dir[0] = '\0';
@@ -495,6 +547,7 @@ bool qlinq_vpn_credentials_create(const uint8_t master_key[QLINQ_VPN_KEY_BYTES],
   ok = true;
 
 cleanup:
+  OPENSSL_cleanse(serials, sizeof(serials));
   X509_free(own_cert);
   X509_free(ca_cert);
   EVP_PKEY_free(cli_key);
@@ -536,8 +589,10 @@ void qlinq_vpn_credentials_destroy(qlinq_vpn_credentials_t *creds) {
 
 bool qlinq_vpn_credentials_verify_peer_der(const qlinq_vpn_credentials_t *creds,
                                            const uint8_t *der, size_t der_len) {
-  if (!creds || !der || der_len == 0 || creds->expected_peer_spki_len == 0 ||
-      creds->ca_spki_len == 0)
+  if (!creds || !der || der_len == 0 || der_len > LONG_MAX ||
+      creds->expected_peer_spki_len == 0 ||
+      creds->expected_peer_spki_len > sizeof(creds->expected_peer_spki) ||
+      creds->ca_spki_len == 0 || creds->ca_spki_len > sizeof(creds->ca_spki))
     return false;
 
   const unsigned char *p = der;

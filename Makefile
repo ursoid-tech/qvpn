@@ -4,6 +4,7 @@ CC ?= gcc
 AR ?= ar
 CODEC_TARGET ?= native
 UNAME_S := $(shell uname -s)
+WITH_NM ?= $(if $(filter Linux,$(UNAME_S)),$(shell pkg-config --exists gio-2.0 gio-unix-2.0 2>/dev/null && echo 1 || echo 0),0)
 
 QLINQ_DIR := deps/qlinq
 QLINQ_LIB := $(QLINQ_DIR)/libqlinq.a
@@ -22,6 +23,7 @@ endif
 CFLAGS ?= -O2
 CFLAGS_COMMON := -Wall -Wextra -Wvla -std=c11 -g -D_GNU_SOURCE -D_DEFAULT_SOURCE \
                  -DQUICLY_HAVE_FLEXICAST=1 -DQUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT=8
+DEPFLAGS := -MD -MP
 SANITIZER_FLAGS := -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=pointer-overflow
 INCLUDES := -Iinclude -Isrc -I$(QLINQ_DIR)/src/common \
             -I$(QLINQ_DIR)/deps/nanors -I$(QLINQ_DIR)/deps/nanors/deps/obl \
@@ -35,11 +37,30 @@ CORE_OBJS := $(CORE_SRCS:.c=.o)
 
 all: qlinq-vpn nm-client
 
-$(QLINQ_LIB):
-	$(MAKE) -C $(QLINQ_DIR) CODEC_TARGET=$(CODEC_TARGET) libqlinq.a
+bootstrap-deps:
+	sh scripts/bootstrap-deps.sh
 
-src/%.o: src/%.c include/qlinq_vpn.h src/crypto.h src/os.h
-	$(CC) $(CFLAGS_COMMON) $(INCLUDES) $(CFLAGS) -c $< -o $@
+$(QLINQ_LIB): FORCE
+	@test -f $(QLINQ_DIR)/Makefile || { echo 'Missing transport sources: run make bootstrap-deps' >&2; exit 1; }
+	$(MAKE) -C $(QLINQ_DIR) CC="$(CC)" CFLAGS="$(CFLAGS)" CODEC_TARGET=$(CODEC_TARGET) libqlinq.a
+
+define BUILD_CONFIG
+CC=$(CC)
+AR=$(AR)
+CFLAGS=$(CFLAGS)
+CPPFLAGS=$(CPPFLAGS)
+LDFLAGS=$(LDFLAGS)
+LDFLAGS_SYS=$(LDFLAGS_SYS)
+CFLAGS_COMMON=$(CFLAGS_COMMON)
+INCLUDES=$(INCLUDES)
+endef
+
+.build-config: FORCE
+	$(file >$@.tmp,$(BUILD_CONFIG))
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
+src/%.o: src/%.c .build-config
+	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) -c $< -o $@
 
 libqlinq-vpn.a: $(CORE_OBJS)
 	rm -f $@.tmp
@@ -47,19 +68,28 @@ libqlinq-vpn.a: $(CORE_OBJS)
 	mv $@.tmp $@
 
 qlinq-vpn: src/main.o libqlinq-vpn.a $(QLINQ_LIB)
-	$(CC) $(CFLAGS) -o $@ src/main.o libqlinq-vpn.a $(QLINQ_LIB) $(LDFLAGS_SYS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/main.o libqlinq-vpn.a $(QLINQ_LIB) $(LDFLAGS_SYS)
 
 nm-client: libqlinq-vpn.a $(QLINQ_LIB)
-	@if [ "$(UNAME_S)" = "Linux" ] && [ -f clients/network-manager/Makefile ]; then \
+	@if [ "$(WITH_NM)" = "1" ]; then \
 		$(MAKE) -C clients/network-manager CC="$(CC)" CFLAGS="$(CFLAGS)" all; \
 	fi
 
-t/test_core: t/test_core.c clients/ios/QlinqVPNTunnel/QlinqVpnBridge.c libqlinq-vpn.a $(QLINQ_LIB)
-	$(CC) $(CFLAGS_COMMON) $(INCLUDES) $(CFLAGS) -o $@ t/test_core.c clients/ios/QlinqVPNTunnel/QlinqVpnBridge.c libqlinq-vpn.a $(QLINQ_LIB) $(LDFLAGS_SYS)
+t/test_core: t/test_core.c clients/ios/QlinqVPNTunnel/QlinqVpnBridge.c clients/ios/QlinqVPNTunnel/QlinqVpnBridge.h libqlinq-vpn.a $(QLINQ_LIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ t/test_core.c clients/ios/QlinqVPNTunnel/QlinqVpnBridge.c libqlinq-vpn.a $(QLINQ_LIB) $(LDFLAGS_SYS)
+
+ifeq ($(UNAME_S),Linux)
+t/test_os: t/test_os.c src/os.o src/packet.o
+	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -Wl,--wrap=socket,--wrap=ioctl -o $@ t/test_os.c src/os.o src/packet.o
+
+check: t/test_os
+endif
 
 check: all t/test_core
 	./t/test_core
-	@if [ "$(UNAME_S)" = "Linux" ] && [ -f clients/network-manager/Makefile ]; then \
+	python3 t/test_cli.py
+	@if [ "$(UNAME_S)" = "Linux" ]; then ./t/test_os; fi
+	@if [ "$(WITH_NM)" = "1" ]; then \
 		$(MAKE) -C clients/network-manager check; \
 	fi
 
@@ -81,7 +111,10 @@ install: qlinq-vpn
 	install -m 755 qlinq-vpn $(DESTDIR)$(PREFIX)/sbin/qlinq-vpn
 
 clean:
-	rm -f qlinq-vpn libqlinq-vpn.a libqlinq-vpn.a.tmp src/*.o src/*.d t/test_core
+	rm -f qlinq-vpn libqlinq-vpn.a libqlinq-vpn.a.tmp src/*.o src/*.d t/test_core t/test_os .build-config .build-config.tmp
 	@if [ -f clients/network-manager/Makefile ]; then $(MAKE) -C clients/network-manager clean; fi
 
-.PHONY: all nm-client check check-sanitize indent install clean
+-include $(CORE_OBJS:.o=.d) src/main.d
+
+FORCE:
+.PHONY: all bootstrap-deps nm-client check check-sanitize indent install clean FORCE

@@ -234,8 +234,18 @@ fun MainScreen() {
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.IO) {
             val msg = runCatching {
-                val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error("Cannot read file")
+                val raw = context.contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArray(4097)
+                    var count = 0
+                    while (count < buffer.size) {
+                        val n = input.read(buffer, count, buffer.size - count)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        count += n
+                    }
+                    require(count <= 4096) { "Key file exceeds 4096 bytes" }
+                    buffer.copyOf(count)
+                } ?: error("Cannot read file")
                 val keyBytes = if (raw.size == 32) {
                     raw
                 } else {

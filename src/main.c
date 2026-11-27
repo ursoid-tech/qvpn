@@ -1,12 +1,14 @@
 #include "qlinq_vpn.h"
+#include "os.h"
 
+#include <errno.h>
 #include <openssl/crypto.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static volatile int g_stop_flag;
+static volatile sig_atomic_t g_stop_flag;
 
 static void on_signal(int sig) {
   (void)sig;
@@ -47,12 +49,34 @@ static void usage(FILE *out, const char *prog) {
       prog, prog, prog, prog, prog);
 }
 
+static bool parse_unsigned(const char *s, unsigned long min, unsigned long max,
+                           unsigned long *out) {
+  if (!s || !*s || *s < '0' || *s > '9')
+    return false;
+  char *end = NULL;
+  errno = 0;
+  unsigned long value = strtoul(s, &end, 10);
+  if (errno || *end || value < min || value > max)
+    return false;
+  *out = value;
+  return true;
+}
+
+static bool copy_argument(char *out, size_t cap, const char *value) {
+  if (strlen(value) >= cap) {
+    fprintf(stderr, "qlinq-vpn: argument exceeds maximum length (%zu)\n",
+            cap - 1U);
+    return false;
+  }
+  memcpy(out, value, strlen(value) + 1U);
+  return true;
+}
+
 static bool parse_port_or_auto(const char *s, uint16_t *out) {
   if (!s || strcmp(s, "auto") == 0)
     return true;
-  char *end = NULL;
-  unsigned long v = strtoul(s, &end, 10);
-  if (!end || *end != '\0' || v == 0 || v > 65535UL)
+  unsigned long v;
+  if (!parse_unsigned(s, 1, 65535, &v))
     return false;
   *out = (uint16_t)v;
   return true;
@@ -70,9 +94,9 @@ static void format_bytes(uint64_t bytes, char out[32]) {
 }
 
 static void cli_stats_printer(const qlinq_vpn_stats_t *st, void *ud) {
-  bool as_json = ud != NULL;
+  bool as_json = ud && *(const bool *)ud;
   if (as_json) {
-    char buf[2048];
+    char buf[4096];
     qlinq_vpn_format_stats_json(st, buf, sizeof(buf));
     fprintf(stderr, "%s\n", buf);
     return;
@@ -147,16 +171,28 @@ int main(int argc, char **argv) {
   }
 
   if (strcmp(argv[1], "genkey") == 0) {
+    if (argc > 3) {
+      usage(stderr, argv[0]);
+      return 1;
+    }
     const char *path = argc >= 3 ? argv[2] : "vpn.key";
     uint8_t key[QLINQ_VPN_KEY_BYTES];
     if (!qlinq_vpn_genkey_file(path, key)) {
-      fprintf(stderr, "qlinq-vpn: failed to write key file '%s'\n", path);
+      fprintf(stderr,
+              "qlinq-vpn: cannot create key file '%s' (choose a new path; "
+              "existing files are preserved)\n",
+              path);
       return 1;
     }
     char b64[45];
     char fp[QLINQ_VPN_FINGERPRINT_HEX_LEN];
     qlinq_vpn_encode_base64(key, b64);
-    (void)qlinq_vpn_key_fingerprint(key, fp);
+    if (!qlinq_vpn_key_fingerprint(key, fp)) {
+      OPENSSL_cleanse(key, sizeof(key));
+      OPENSSL_cleanse(b64, sizeof(b64));
+      fprintf(stderr, "qlinq-vpn: fingerprint derivation failed\n");
+      return 1;
+    }
     OPENSSL_cleanse(key, sizeof(key));
     printf("wrote %s\nbase64: %s\nfingerprint: %.16s\n", path, b64, fp);
     OPENSSL_cleanse(b64, sizeof(b64));
@@ -164,7 +200,7 @@ int main(int argc, char **argv) {
   }
 
   if (strcmp(argv[1], "printkey") == 0) {
-    if (argc < 3) {
+    if (argc != 3) {
       usage(stderr, argv[0]);
       return 1;
     }
@@ -178,7 +214,13 @@ int main(int argc, char **argv) {
     char fp[QLINQ_VPN_FINGERPRINT_HEX_LEN];
     qlinq_vpn_encode_base64(key, b64);
     qlinq_vpn_encode_hex(key, sizeof(key), hex);
-    (void)qlinq_vpn_key_fingerprint(key, fp);
+    if (!qlinq_vpn_key_fingerprint(key, fp)) {
+      OPENSSL_cleanse(key, sizeof(key));
+      OPENSSL_cleanse(b64, sizeof(b64));
+      OPENSSL_cleanse(hex, sizeof(hex));
+      fprintf(stderr, "qlinq-vpn: fingerprint derivation failed\n");
+      return 1;
+    }
     OPENSSL_cleanse(key, sizeof(key));
     printf("base64: %s\nhex: %s\nfingerprint: %s\n", b64, hex, fp);
     OPENSSL_cleanse(b64, sizeof(b64));
@@ -215,8 +257,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "qlinq-vpn: missing --stats-ms value\n");
         return 1;
       }
-      unsigned long ms = strtoul(argv[idx++], NULL, 10);
-      if (ms < 100UL || ms > 3600000UL) {
+      unsigned long ms;
+      if (!parse_unsigned(argv[idx++], 100, 3600000, &ms)) {
         fprintf(stderr, "qlinq-vpn: --stats-ms must be 100..3600000\n");
         return 1;
       }
@@ -231,8 +273,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "qlinq-vpn: missing --mtu value\n");
         return 1;
       }
-      unsigned long m = strtoul(argv[idx++], NULL, 10);
-      if (m < QLINQ_VPN_MIN_MTU || m > QLINQ_VPN_MAX_MTU) {
+      unsigned long m;
+      if (!parse_unsigned(argv[idx++], QLINQ_VPN_MIN_MTU, QLINQ_VPN_MAX_MTU,
+                          &m)) {
         fprintf(stderr, "qlinq-vpn: MTU must be %u..%u\n", QLINQ_VPN_MIN_MTU,
                 QLINQ_VPN_MAX_MTU);
         return 1;
@@ -293,10 +336,11 @@ int main(int argc, char **argv) {
   if (opt_stats_ms > 0) {
     cfg.stats_interval_ms = opt_stats_ms;
     cfg.stats_cb = cli_stats_printer;
-    cfg.stats_user_data = opt_stats_json ? (void *)1 : NULL;
+    cfg.stats_user_data = &opt_stats_json;
   }
   for (size_t i = 0; i < opt_uplink_count; i++) {
-    snprintf(cfg.uplinks[i], sizeof(cfg.uplinks[i]), "%s", opt_uplinks[i]);
+    if (!copy_argument(cfg.uplinks[i], sizeof(cfg.uplinks[i]), opt_uplinks[i]))
+      return 1;
   }
   cfg.uplink_count = opt_uplink_count;
 
@@ -307,39 +351,57 @@ int main(int argc, char **argv) {
 
   if (is_server) {
     if (idx < argc)
-      snprintf(cfg.bind_ip, sizeof(cfg.bind_ip), "%s", argv[idx++]);
+      if (!copy_argument(cfg.bind_ip, sizeof(cfg.bind_ip), argv[idx++]))
+        goto invalid_config;
   } else {
     if (idx >= argc || strcmp(argv[idx], "auto") == 0) {
       fprintf(stderr, "qlinq-vpn: client/test requires <server_host>\n");
-      return 1;
+      goto invalid_config;
     }
-    snprintf(cfg.server_host, sizeof(cfg.server_host), "%s", argv[idx++]);
+    if (!copy_argument(cfg.server_host, sizeof(cfg.server_host), argv[idx++]))
+      goto invalid_config;
   }
 
   if (idx < argc && !parse_port_or_auto(argv[idx++], &cfg.port)) {
     fprintf(stderr, "qlinq-vpn: invalid port\n");
-    return 1;
+    goto invalid_config;
   }
 
   if (!is_test) {
     if (idx < argc)
-      snprintf(cfg.tun_name, sizeof(cfg.tun_name), "%s", argv[idx++]);
+      if (!copy_argument(cfg.tun_name, sizeof(cfg.tun_name), argv[idx++]))
+        goto invalid_config;
     if (idx < argc && strcmp(argv[idx], "auto") != 0) {
-      snprintf(cfg.local_tun_ip, sizeof(cfg.local_tun_ip), "%s", argv[idx]);
-      (void)qlinq_vpn_derive_ipv6_from_ipv4(cfg.local_tun_ip,
-                                            cfg.local_tun_ip6);
+      if (!copy_argument(cfg.local_tun_ip, sizeof(cfg.local_tun_ip),
+                         argv[idx]) ||
+          !qlinq_vpn_derive_ipv6_from_ipv4(cfg.local_tun_ip,
+                                           cfg.local_tun_ip6)) {
+        fprintf(stderr, "qlinq-vpn: invalid local tunnel IPv4 address\n");
+        goto invalid_config;
+      }
     }
     if (idx < argc)
       idx++;
     if (idx < argc && strcmp(argv[idx], "auto") != 0) {
-      snprintf(cfg.remote_tun_ip, sizeof(cfg.remote_tun_ip), "%s", argv[idx]);
-      (void)qlinq_vpn_derive_ipv6_from_ipv4(cfg.remote_tun_ip,
-                                            cfg.remote_tun_ip6);
+      if (!copy_argument(cfg.remote_tun_ip, sizeof(cfg.remote_tun_ip),
+                         argv[idx]) ||
+          !qlinq_vpn_derive_ipv6_from_ipv4(cfg.remote_tun_ip,
+                                           cfg.remote_tun_ip6)) {
+        fprintf(stderr, "qlinq-vpn: invalid remote tunnel IPv4 address\n");
+        goto invalid_config;
+      }
     }
     if (idx < argc)
       idx++;
     if (idx < argc)
-      snprintf(cfg.ext_if_or_gw, sizeof(cfg.ext_if_or_gw), "%s", argv[idx++]);
+      if (!copy_argument(cfg.ext_if_or_gw, sizeof(cfg.ext_if_or_gw),
+                         argv[idx++]))
+        goto invalid_config;
+  }
+
+  if (idx != argc) {
+    fprintf(stderr, "qlinq-vpn: unexpected extra arguments\n");
+    goto invalid_config;
   }
 
   char err[256] = {0};
@@ -365,6 +427,21 @@ int main(int argc, char **argv) {
   (void)sigaction(SIGTERM, &sa, NULL);
   (void)signal(SIGPIPE, SIG_IGN);
 
+  /* open TUN explicitly when CLI caller manages routes */
+  if (!opt_routes) {
+    char if_name[IFNAMSIZ];
+    cfg.borrowed_tun_fd = qlinq_vpn_os_tun_create(if_name, cfg.tun_name);
+    if (cfg.borrowed_tun_fd < 0) {
+      fprintf(stderr, "qlinq-vpn: cannot create TUN: %s\n", strerror(errno));
+      goto invalid_config;
+    }
+    cfg.close_borrowed_tun = true;
+    snprintf(cfg.tun_name, sizeof(cfg.tun_name), "%s", if_name);
+    fprintf(stderr,
+            "qlinq-vpn: created %s; configure addresses, MTU, routes, and DNS "
+            "manually\n",
+            if_name);
+  }
   int rc = qlinq_vpn_run(&cfg, &g_stop_flag, err, sizeof(err));
   OPENSSL_cleanse(&cfg, sizeof(cfg));
   if (rc != 0) {
@@ -372,4 +449,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   return 0;
+
+invalid_config:
+  OPENSSL_cleanse(&cfg, sizeof(cfg));
+  return 1;
 }

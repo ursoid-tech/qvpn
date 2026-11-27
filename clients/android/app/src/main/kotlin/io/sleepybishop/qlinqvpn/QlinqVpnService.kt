@@ -14,6 +14,10 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import java.util.concurrent.Executors
 import android.util.Base64
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -30,6 +34,8 @@ class QlinqVpnService : VpnService() {
 
         private const val CHANNEL_ID = "qlinq-vpn-tunnel"
         private const val NOTIFICATION_ID = 1
+        // serialize native lifecycle across service restarts
+        private val nativeOperations = Executors.newSingleThreadExecutor()
 
         @Volatile
         var running: Boolean = false
@@ -73,11 +79,14 @@ class QlinqVpnService : VpnService() {
     }
 
     private var cellularCallback: ConnectivityManager.NetworkCallback? = null
+    private val operations get() = nativeOperations
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var stopRequested = false
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        QlinqVpnNative.bindService(this, cacheDir.absolutePath)
+        operations.execute { QlinqVpnNative.bindService(this, cacheDir.absolutePath) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -90,14 +99,24 @@ class QlinqVpnService : VpnService() {
                 startForegroundCompat()
                 if (running) {
                     broadcastState(true, "connected")
-                    return START_STICKY
+                    return START_NOT_STICKY
                 }
-                Thread { runVpn() }.start()
+                stopRequested = false
+                running = true
+                broadcastState(true, "starting")
+                operations.execute {
+                    try {
+                        if (!stopRequested) runVpn()
+                    } catch (e: Exception) {
+                        fail("VPN configuration failed: ${e.message}")
+                    }
+                }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
+    @Synchronized
     private fun requestCellularForMultipath(enable: Boolean) {
         val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         cellularCallback?.let {
@@ -121,7 +140,7 @@ class QlinqVpnService : VpnService() {
 
     private fun runVpn() {
         val server = Prefs.server(this)
-        val port = Prefs.port(this).toIntOrNull() ?: 4433
+        val port = Prefs.port(this).toIntOrNull()
         val key = decodeKey(Prefs.key(this))
         val delivery = Prefs.deliveryMode(this)
         val multipath = Prefs.multipath(this)
@@ -132,6 +151,10 @@ class QlinqVpnService : VpnService() {
 
         if (server.isBlank()) {
             fail("No server address configured")
+            return
+        }
+        if (port == null || port !in 1..65535) {
+            fail("Invalid UDP port: expected 1-65535")
             return
         }
         if (key == null) {
@@ -159,17 +182,24 @@ class QlinqVpnService : VpnService() {
         }
 
         if (routeMode == Prefs.ROUTE_WHITELIST) {
+            var allowedApps = 0
             for (pkg in whitelist) {
                 if (pkg == packageName) continue
                 try {
                     builder.addAllowedApplication(pkg)
+                    allowedApps++
                 } catch (_: PackageManager.NameNotFoundException) {
                 }
+            }
+            if (allowedApps == 0) {
+                fail("No selected apps are installed; update the whitelist")
+                return
             }
         } else {
             builder.addDisallowedApplication(packageName)
         }
 
+        if (stopRequested) return
         val pfd = try {
             builder.establish()
         } catch (e: Exception) {
@@ -181,23 +211,39 @@ class QlinqVpnService : VpnService() {
             return
         }
 
-        val fd = pfd.detachFd()
+        val fd = pfd.use { it.detachFd() }
+        if (stopRequested) {
+            ParcelFileDescriptor.adoptFd(fd).close()
+            return
+        }
         val rc = try {
             QlinqVpnNative.start(fd, key, server, port, delivery, multipath, mtu)
         } catch (t: Throwable) {
+            // close fd only when JNI symbol is missing and native start never ran
+            if (t is UnsatisfiedLinkError) ParcelFileDescriptor.adoptFd(fd).close()
             fail("Native start failed: ${t.message}")
             return
+        } finally {
+            key.fill(0)
         }
         if (rc != 0) {
             fail("Failed to start qlinq QUIC tunnel")
             return
         }
 
-        running = true
-        broadcastState(true, "starting")
     }
 
-    fun onNativeState(stateCode: Int, detail: String) {
+    fun onNativeState(stateCode: Int, detail: String, generation: Long) {
+        // dispatch off native worker so stop never self-joins
+        mainHandler.post {
+            if (generation == QlinqVpnNative.callbackGeneration()) {
+                handleNativeState(stateCode, detail)
+            }
+        }
+    }
+
+    private fun handleNativeState(stateCode: Int, detail: String) {
+        if (stopRequested || !running) return
         when (stateCode) {
             2 -> {
                 running = true
@@ -233,17 +279,23 @@ class QlinqVpnService : VpnService() {
     }
 
     private fun fail(error: String) {
-        running = false
-        requestCellularForMultipath(false)
-        broadcastState(false, "failed", error)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        mainHandler.post {
+            if (stopRequested) return@post
+            stopRequested = true
+            running = false
+            requestCellularForMultipath(false)
+            operations.execute { QlinqVpnNative.stop() }
+            broadcastState(false, "failed", error)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     private fun shutdown() {
+        stopRequested = true
         running = false
         requestCellularForMultipath(false)
-        runCatching { QlinqVpnNative.stop() }
+        operations.execute { QlinqVpnNative.stop() }
         broadcastState(false, "stopped")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -251,8 +303,13 @@ class QlinqVpnService : VpnService() {
 
     override fun onDestroy() {
         shutdown()
-        QlinqVpnNative.bindService(null, null)
+        operations.execute { QlinqVpnNative.bindService(null, null) }
         super.onDestroy()
+    }
+
+    override fun onRevoke() {
+        shutdown()
+        super.onRevoke()
     }
 
     private fun createChannel() {

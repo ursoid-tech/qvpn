@@ -1,6 +1,16 @@
 import Foundation
 import NetworkExtension
 
+private final class NativePacketContext {
+    weak var provider: PacketTunnelProvider?
+    let generation: UUID
+
+    init(provider: PacketTunnelProvider, generation: UUID) {
+        self.provider = provider
+        self.generation = generation
+    }
+}
+
 private func nativePacketCallback(
     bytes: UnsafePointer<UInt8>?,
     len: Int,
@@ -8,13 +18,19 @@ private func nativePacketCallback(
     ctx: UnsafeMutableRawPointer?
 ) {
     guard let bytes, len > 0, let ctx else { return }
-    let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
+    let context = Unmanaged<NativePacketContext>.fromOpaque(ctx).takeUnretainedValue()
     let data = Data(bytes: bytes, count: len)
-    provider.deliverInboundPacket(data, protocolFamily: afFamily)
+    context.provider?.deliverInboundPacket(data, protocolFamily: afFamily, generation: context.generation)
 }
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
+    // serialize native handle lifecycle and packet flow
+    private let lifecycleQueue = DispatchQueue(label: "io.sleepybishop.qlinqvpn.tunnel")
     private var nativeHandle: OpaquePointer?
+    private var nativeContext: NativePacketContext?
+    private var generation = UUID()
+    private let inboundLock = NSLock()
+    private var pendingInboundPackets = 0
     private var currentProfileID: UUID?
     private var isActive = false
 
@@ -24,7 +40,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ) {
         qlog("startTunnel invoked")
         let selectedID = VPNProfile.loadSelectedID()
-        currentProfileID = selectedID
 
         guard let selectedID,
               let profile = VPNProfile.loadAll().first(where: { $0.id == selectedID }),
@@ -42,11 +57,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let cfg = profile.serverConfig
         let tempDir = FileManager.default.temporaryDirectory.path
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
+        lifecycleQueue.async {
+            guard self.nativeHandle == nil else {
+                completionHandler(QlinqVPNError.nativeFailure("Tunnel already started"))
+                return
+            }
 
+            self.currentProfileID = selectedID
+            self.generation = UUID()
+            let context = NativePacketContext(provider: self, generation: self.generation)
+            self.nativeContext = context
             var errBuf = [CChar](repeating: 0, count: 256)
-            let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+            let selfPtr = Unmanaged.passUnretained(context).toOpaque()
 
             let handle = key.withUnsafeBufferPointer { keyPtr in
                 qlinq_vpn_ios_start(
@@ -65,6 +87,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             guard let handle else {
+                self.nativeContext = nil
                 let detail = String(cString: errBuf)
                 DisconnectInfo.save(DisconnectInfo(
                     code: .connectFailed,
@@ -91,6 +114,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let detail = String(cString: errBuf)
                 qlinq_vpn_ios_stop(handle)
                 self.nativeHandle = nil
+                self.nativeContext = nil
                 DisconnectInfo.save(DisconnectInfo(
                     code: .handshakeFailed,
                     detail: detail,
@@ -106,15 +130,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             DisconnectInfo.clear()
 
             self.applyNetworkSettings(config: cfg, resolvedServerIP: remoteAddr) { error in
-                if let error {
-                    qlinq_vpn_ios_stop(handle)
-                    self.nativeHandle = nil
-                    completionHandler(error)
-                    return
+                self.lifecycleQueue.async {
+                    guard self.nativeHandle == handle else {
+                        completionHandler(QlinqVPNError.nativeFailure("Tunnel startup was cancelled"))
+                        return
+                    }
+                    if let error {
+                        self.nativeHandle = nil
+                        qlinq_vpn_ios_stop(handle)
+                        self.nativeContext = nil
+                        completionHandler(error)
+                        return
+                    }
+                    self.isActive = true
+                    self.readOutboundLoop()
+                    completionHandler(nil)
                 }
-                self.isActive = true
-                self.readOutboundLoop()
-                completionHandler(nil)
             }
         }
     }
@@ -124,20 +155,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: @escaping () -> Void
     ) {
         qlog("stopTunnel reason=\(reason.rawValue)")
-        isActive = false
-        if reason == .userInitiated || reason == .appUpdate || reason == .none {
-            DisconnectInfo.save(DisconnectInfo(
-                code: .stoppedByUser,
-                detail: "Stop reason: \(reason.rawValue)",
-                timestamp: Date(),
-                profileID: currentProfileID
-            ))
+        lifecycleQueue.async {
+            self.isActive = false
+            self.generation = UUID()
+            if reason == .userInitiated || reason == .appUpdate || reason == .none {
+                DisconnectInfo.save(DisconnectInfo(
+                    code: .stoppedByUser,
+                    detail: "Stop reason: \(reason.rawValue)",
+                    timestamp: Date(),
+                    profileID: self.currentProfileID
+                ))
+            }
+            if let h = self.nativeHandle {
+                self.nativeHandle = nil
+                qlinq_vpn_ios_stop(h)
+            }
+            self.nativeContext = nil
+            completionHandler()
         }
-        if let h = nativeHandle {
-            nativeHandle = nil
-            qlinq_vpn_ios_stop(h)
-        }
-        completionHandler()
     }
 
     override func handleAppMessage(
@@ -145,36 +180,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: ((Data?) -> Void)?
     ) {
         guard let completionHandler else { return }
-        guard let h = nativeHandle else {
-            completionHandler(nil)
-            return
-        }
-        var jsonBuf = [CChar](repeating: 0, count: 4096)
-        let len = qlinq_vpn_ios_stats_json(h, &jsonBuf, jsonBuf.count)
-        if len > 0 {
-            let str = String(cString: jsonBuf)
-            completionHandler(Data(str.utf8))
-        } else {
-            completionHandler(nil)
+        lifecycleQueue.async {
+            guard let h = self.nativeHandle else {
+                completionHandler(nil)
+                return
+            }
+            var jsonBuf = [CChar](repeating: 0, count: 4096)
+            let len = qlinq_vpn_ios_stats_json(h, &jsonBuf, jsonBuf.count)
+            completionHandler(len > 0 ? Data(String(cString: jsonBuf).utf8) : nil)
         }
     }
 
-    func deliverInboundPacket(_ packet: Data, protocolFamily: Int32) {
-        guard isActive else { return }
-        packetFlow.writePackets([packet], withProtocols: [NSNumber(value: protocolFamily)])
+    fileprivate func deliverInboundPacket(_ packet: Data, protocolFamily: Int32, generation: UUID) {
+        // bound inbound queue without blocking native worker
+        inboundLock.lock()
+        guard pendingInboundPackets < 256 else {
+            inboundLock.unlock()
+            return
+        }
+        pendingInboundPackets += 1
+        inboundLock.unlock()
+        lifecycleQueue.async {
+            self.inboundLock.lock()
+            self.pendingInboundPackets -= 1
+            self.inboundLock.unlock()
+            guard self.isActive, self.generation == generation else { return }
+            self.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: protocolFamily)])
+        }
     }
 
     private func readOutboundLoop() {
+        let generation = self.generation
         packetFlow.readPackets { [weak self] packets, _ in
-            guard let self, self.isActive, let h = self.nativeHandle else { return }
-            for pkt in packets {
-                pkt.withUnsafeBytes { raw in
-                    if let base = raw.bindMemory(to: UInt8.self).baseAddress {
-                        _ = qlinq_vpn_ios_send_packet(h, base, pkt.count)
+            guard let self else { return }
+            self.lifecycleQueue.async {
+                guard self.isActive, self.generation == generation,
+                      let h = self.nativeHandle else { return }
+                for pkt in packets {
+                    pkt.withUnsafeBytes { raw in
+                        if let base = raw.bindMemory(to: UInt8.self).baseAddress {
+                            _ = qlinq_vpn_ios_send_packet(h, base, pkt.count)
+                        }
                     }
                 }
+                self.readOutboundLoop()
             }
-            self.readOutboundLoop()
         }
     }
 

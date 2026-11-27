@@ -14,7 +14,7 @@ typedef struct qlinq_vpn_ios_handle qlinq_vpn_ios_handle_t;
 typedef void (*qlinq_vpn_ios_packet_cb)(const uint8_t *bytes, size_t len,
                                         int af_family, void *ctx);
 
-/* start native qlinq-vpn client session for NEPacketTunnelProvider */
+/* start native qlinq-vpn client session for iOS packet tunnel */
 qlinq_vpn_ios_handle_t *qlinq_vpn_ios_start(
     const char *server_host, uint16_t port, const uint8_t *key32,
     const char *mode_name, bool multipath, uint16_t mtu, const char *temp_dir,

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(qlinq_vpn C)
 
-set(QLINQ_VPN_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../../../..)
+get_filename_component(QLINQ_VPN_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../../.." ABSOLUTE)
 set(QLINQ_DIR ${QLINQ_VPN_ROOT}/deps/qlinq)
 
 set(QUICLY_SRCS
@@ -81,10 +81,18 @@ set(QLINQ_ENGINE_SRCS
 )
 
 add_library(qlinq_deps OBJECT ${QUICLY_SRCS} ${NANORQ_SRCS})
+set_target_properties(qlinq_deps PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(qlinq_deps PRIVATE -O3 -std=c11 -w)
 
-add_library(qlinq_vpn SHARED
-  qlinq_vpn_jni.c
+if(ANDROID)
+  set(QLINQ_VPN_LIBRARY_TYPE SHARED)
+  set(QLINQ_VPN_BRIDGE_SOURCE ${CMAKE_CURRENT_LIST_DIR}/qlinq_vpn_jni.c)
+else()
+  set(QLINQ_VPN_LIBRARY_TYPE STATIC)
+endif()
+
+add_library(qlinq_vpn ${QLINQ_VPN_LIBRARY_TYPE}
+  ${QLINQ_VPN_BRIDGE_SOURCE}
   ${QLINQ_VPN_ROOT}/src/crypto.c
   ${QLINQ_VPN_ROOT}/src/packet.c
   ${QLINQ_VPN_ROOT}/src/os.c
@@ -121,11 +129,16 @@ if(openssl_FOUND)
   target_link_libraries(qlinq_deps PRIVATE openssl::crypto openssl::ssl)
   target_link_libraries(qlinq_vpn PRIVATE openssl::ssl openssl::crypto)
 else()
-  find_package(OpenSSL REQUIRED)
+  find_package(OpenSSL 3.0 REQUIRED)
   target_include_directories(qlinq_deps PRIVATE ${OPENSSL_INCLUDE_DIR})
   target_include_directories(qlinq_vpn PRIVATE ${OPENSSL_INCLUDE_DIR})
   target_link_libraries(qlinq_vpn PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
-find_library(log-lib log)
-target_link_libraries(qlinq_vpn PRIVATE ${log-lib} m dl)
+if(ANDROID)
+  find_library(log-lib log REQUIRED)
+  target_link_libraries(qlinq_vpn PRIVATE ${log-lib} m dl)
+else()
+  set_target_properties(qlinq_vpn PROPERTIES OUTPUT_NAME qlinq-vpn)
+  target_link_libraries(qlinq_vpn PRIVATE m)
+endif()

@@ -1,4 +1,5 @@
 #include "qlinq_vpn.h"
+#include "nm_settings.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -67,19 +68,6 @@ static bool valid_profile_name(const char *s) {
   return true;
 }
 
-static void make_uuid_v4(char out[37]) {
-  uint8_t b[16];
-  if (RAND_bytes(b, sizeof(b)) != 1)
-    memset(b, 0x42, sizeof(b));
-  b[6] = (uint8_t)((b[6] & 0x0fU) | 0x40U);
-  b[8] = (uint8_t)((b[8] & 0x3fU) | 0x80U);
-  snprintf(
-      out, 37,
-      "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-      b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
-      b[12], b[13], b[14], b[15]);
-}
-
 static int exec_nmcli(char *const argv[]) {
   pid_t pid = fork();
   if (pid < 0) {
@@ -92,9 +80,117 @@ static int exec_nmcli(char *const argv[]) {
     _exit(127);
   }
   int status = 0;
-  if (waitpid(pid, &status, 0) < 0)
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno == EINTR)
+      continue;
     return 1;
+  }
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+static int export_profile(GKeyFile *profile, const char *path) {
+  gsize len = 0;
+  char *text = g_key_file_to_data(profile, &len, NULL);
+  if (!text)
+    return 1;
+  /* never overwrite existing profile or follow symlinks */
+  int fd =
+      open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  int rc = 1;
+  if (fd < 0) {
+    perror(path);
+  } else {
+    size_t written = 0;
+    while (written < len) {
+      ssize_t n = write(fd, text + written, len - written);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0)
+        break;
+      written += (size_t)n;
+    }
+    bool complete = written == len && fsync(fd) == 0;
+    int close_rc = close(fd);
+    if (complete && close_rc == 0)
+      rc = 0;
+    else {
+      fprintf(stderr, "qlinq-vpn-nm: failed to write '%s'\n", path);
+      unlink(path);
+    }
+  }
+  OPENSSL_cleanse(text, len);
+  g_free(text);
+  return rc;
+}
+
+static int add_profile(GKeyFile *profile) {
+  GError *error = NULL;
+  GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+  if (!bus) {
+    fprintf(stderr, "qlinq-vpn-nm: %s\n", error->message);
+    g_error_free(error);
+    return 1;
+  }
+
+  GVariantBuilder settings;
+  g_variant_builder_init(&settings, G_VARIANT_TYPE("a{sa{sv}}"));
+  const char *groups[] = {"connection", "vpn", "ipv4", "ipv6"};
+  for (size_t i = 0; i < G_N_ELEMENTS(groups); i++) {
+    const char *group = groups[i];
+    GVariantBuilder properties, data;
+    g_variant_builder_init(&properties, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_init(&data, G_VARIANT_TYPE("a{ss}"));
+    gchar **keys = g_key_file_get_keys(profile, group, NULL, NULL);
+    for (size_t j = 0; keys[j]; j++) {
+      char *value = g_key_file_get_string(profile, group, keys[j], NULL);
+      if (strcmp(group, "vpn") == 0 && strcmp(keys[j], "service-type") != 0)
+        g_variant_builder_add(&data, "{ss}", keys[j], value);
+      else if (strcmp(keys[j], "autoconnect") == 0 ||
+               strcmp(keys[j], "never-default") == 0)
+        g_variant_builder_add(
+            &properties, "{sv}", keys[j],
+            g_variant_new_boolean(strcmp(value, "true") == 0));
+      else
+        g_variant_builder_add(&properties, "{sv}", keys[j],
+                              g_variant_new_string(value));
+      g_free(value);
+    }
+    g_strfreev(keys);
+    if (strcmp(group, "vpn") == 0) {
+      GVariantBuilder secrets;
+      g_variant_builder_init(&secrets, G_VARIANT_TYPE("a{ss}"));
+      char *key = g_key_file_get_string(profile, "vpn-secrets", "key", NULL);
+      g_variant_builder_add(&secrets, "{ss}", "key", key);
+      OPENSSL_cleanse(key, strlen(key));
+      g_free(key);
+      g_variant_builder_add(&properties, "{sv}", "data",
+                            g_variant_builder_end(&data));
+      g_variant_builder_add(&properties, "{sv}", "secrets",
+                            g_variant_builder_end(&secrets));
+    } else {
+      g_variant_builder_clear(&data);
+    }
+    g_variant_builder_add(&settings, "{s@a{sv}}", group,
+                          g_variant_builder_end(&properties));
+  }
+
+  /* add via D-Bus to keep key out of argv and preserve existing profiles */
+  GVariant *reply = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.NetworkManager",
+      "/org/freedesktop/NetworkManager/Settings",
+      "org.freedesktop.NetworkManager.Settings", "AddConnection",
+      g_variant_new("(a{sa{sv}})", &settings), G_VARIANT_TYPE("(o)"),
+      G_DBUS_CALL_FLAGS_NONE, 30000, NULL, &error);
+  int rc = reply ? 0 : 1;
+  if (reply)
+    g_variant_unref(reply);
+  else {
+    fprintf(stderr, "qlinq-vpn-nm: failed to add profile: %s\n",
+            error->message);
+    g_error_free(error);
+  }
+  g_object_unref(bus);
+  return rc;
 }
 
 static int cmd_add(int argc, char **argv) {
@@ -134,19 +230,15 @@ static int cmd_add(int argc, char **argv) {
     } else if (strcmp(a, "--key") == 0) {
       key_arg = v;
     } else if (strcmp(a, "--port") == 0) {
-      unsigned long p = strtoul(v, NULL, 10);
-      if (p == 0 || p > 65535UL) {
+      if (!nm_parse_u16(v, 1, UINT16_MAX, &port)) {
         fprintf(stderr, "qlinq-vpn-nm: invalid port '%s'\n", v);
         return 1;
       }
-      port = (uint16_t)p;
     } else if (strcmp(a, "--mtu") == 0) {
-      unsigned long m = strtoul(v, NULL, 10);
-      if (m < QLINQ_VPN_MIN_MTU || m > QLINQ_VPN_MAX_MTU) {
+      if (!nm_parse_u16(v, QLINQ_VPN_MIN_MTU, QLINQ_VPN_MAX_MTU, &mtu)) {
         fprintf(stderr, "qlinq-vpn-nm: invalid MTU '%s'\n", v);
         return 1;
       }
-      mtu = (uint16_t)m;
     } else if (strcmp(a, "--mode") == 0) {
       if (!qlinq_vpn_mode_parse(v, &mode)) {
         fprintf(stderr, "qlinq-vpn-nm: invalid mode '%s'\n", v);
@@ -204,118 +296,62 @@ static int cmd_add(int argc, char **argv) {
     return 1;
   }
 
+  qlinq_vpn_config_t uplink_cfg = {0};
+  if (!nm_valid_host(server) || !nm_valid_dns(dns) ||
+      !nm_parse_uplinks(uplinks, &uplink_cfg)) {
+    fprintf(stderr, "qlinq-vpn-nm: invalid server, DNS list, or uplink list\n");
+    return 1;
+  }
+
   uint8_t key[QLINQ_VPN_KEY_BYTES];
   if (!qlinq_vpn_load_key(key_arg, key)) {
     fprintf(stderr, "qlinq-vpn-nm: failed to load 32-byte key\n");
     return 1;
   }
   char key_b64[45];
-  char fp[QLINQ_VPN_FINGERPRINT_HEX_LEN];
+  char fp[QLINQ_VPN_FINGERPRINT_HEX_LEN] = {0};
   qlinq_vpn_encode_base64(key, key_b64);
   (void)qlinq_vpn_key_fingerprint(key, fp);
   OPENSSL_cleanse(key, sizeof(key));
 
-  if (keyfile_out) {
-    int fd = open(keyfile_out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) {
-      perror(keyfile_out);
-      OPENSSL_cleanse(key_b64, sizeof(key_b64));
-      return 1;
-    }
-    FILE *f = fdopen(fd, "w");
-    if (!f) {
-      close(fd);
-      OPENSSL_cleanse(key_b64, sizeof(key_b64));
-      return 1;
-    }
-    char uuid[37];
-    make_uuid_v4(uuid);
-    fprintf(f,
-            "[connection]\n"
-            "id=%s\n"
-            "uuid=%s\n"
-            "type=vpn\n"
-            "autoconnect=false\n\n"
-            "[vpn]\n"
-            "service-type=%s\n"
-            "remote=%s\n"
-            "port=%u\n"
-            "mode=%s\n"
-            "multipath=%s\n"
-            "mtu=%u\n"
-            "local-ip=%s\n"
-            "remote-ip=%s\n"
-            "dns=%s\n"
-            "cc=%s\n"
-            "pq=%s\n"
-            "key-flags=0\n",
-            name, uuid, NM_SERVICE_TYPE, server, (unsigned)port,
-            qlinq_vpn_mode_name(mode), multipath ? "yes" : "no", (unsigned)mtu,
-            local_ip, remote_ip, dns, qlinq_vpn_cc_name(cc),
-            qlinq_vpn_pq_name(pq));
-    if (uplinks && *uplinks)
-      fprintf(f, "uplinks=%s\n", uplinks);
-    fprintf(f,
-            "\n[vpn-secrets]\n"
-            "key=%s\n\n"
-            "[ipv4]\n"
-            "method=auto\n"
-            "never-default=%s\n\n"
-            "[ipv6]\n"
-            "method=auto\n"
-            "never-default=%s\n",
-            key_b64, split_only ? "true" : "false",
-            split_only ? "true" : "false");
-    OPENSSL_cleanse(key_b64, sizeof(key_b64));
-    if (fclose(f) != 0)
-      return 1;
-    printf("wrote %s (key fingerprint: %.16s)\n", keyfile_out, fp);
-    return 0;
-  }
-
-  char vpn_data[1024];
-  int n = snprintf(vpn_data, sizeof(vpn_data),
-                   "remote=%s,port=%u,mode=%s,multipath=%s,mtu=%u,local-ip=%s,"
-                   "remote-ip=%s,dns=%s,cc=%s,pq=%s,key-flags=0",
-                   server, (unsigned)port, qlinq_vpn_mode_name(mode),
-                   multipath ? "yes" : "no", (unsigned)mtu, local_ip, remote_ip,
-                   dns, qlinq_vpn_cc_name(cc), qlinq_vpn_pq_name(pq));
-  if (uplinks && *uplinks && n > 0 && (size_t)n < sizeof(vpn_data)) {
-    snprintf(vpn_data + n, sizeof(vpn_data) - (size_t)n, ",uplinks=%s",
-             uplinks);
-  }
-  char vpn_secrets[128];
-  snprintf(vpn_secrets, sizeof(vpn_secrets), "key=%s", key_b64);
+  GKeyFile *profile = g_key_file_new();
+  char *uuid = g_uuid_string_random();
+  g_key_file_set_string(profile, "connection", "id", name);
+  g_key_file_set_string(profile, "connection", "uuid", uuid);
+  g_key_file_set_string(profile, "connection", "type", "vpn");
+  g_key_file_set_boolean(profile, "connection", "autoconnect", false);
+  g_free(uuid);
+  g_key_file_set_string(profile, "vpn", "service-type", NM_SERVICE_TYPE);
+  g_key_file_set_string(profile, "vpn", "remote", server);
+  g_key_file_set_integer(profile, "vpn", "port", port);
+  g_key_file_set_string(profile, "vpn", "mode", qlinq_vpn_mode_name(mode));
+  g_key_file_set_string(profile, "vpn", "multipath", multipath ? "yes" : "no");
+  g_key_file_set_integer(profile, "vpn", "mtu", mtu);
+  g_key_file_set_string(profile, "vpn", "local-ip", local_ip);
+  g_key_file_set_string(profile, "vpn", "remote-ip", remote_ip);
+  g_key_file_set_string(profile, "vpn", "dns", dns);
+  g_key_file_set_string(profile, "vpn", "cc", qlinq_vpn_cc_name(cc));
+  g_key_file_set_string(profile, "vpn", "pq", qlinq_vpn_pq_name(pq));
+  g_key_file_set_string(profile, "vpn", "key-flags", "0");
+  if (uplinks && *uplinks)
+    g_key_file_set_string(profile, "vpn", "uplinks", uplinks);
+  g_key_file_set_string(profile, "vpn-secrets", "key", key_b64);
   OPENSSL_cleanse(key_b64, sizeof(key_b64));
+  g_key_file_set_string(profile, "ipv4", "method", "auto");
+  g_key_file_set_boolean(profile, "ipv4", "never-default", split_only);
+  g_key_file_set_string(profile, "ipv6", "method", "auto");
+  g_key_file_set_boolean(profile, "ipv6", "never-default", split_only);
 
-  /* remove existing profile with same name if present before adding */
-  char *del_args[] = {"nmcli", "connection", "delete",
-                      "id",    (char *)name, NULL};
-  (void)exec_nmcli(del_args);
-
-  char *add_args[] = {"nmcli",
-                      "connection",
-                      "add",
-                      "type",
-                      "vpn",
-                      "con-name",
-                      (char *)name,
-                      "vpn-type",
-                      NM_SERVICE_TYPE,
-                      "vpn.data",
-                      vpn_data,
-                      "vpn.secrets",
-                      vpn_secrets,
-                      "ipv4.never-default",
-                      split_only ? "yes" : "no",
-                      "ipv6.never-default",
-                      split_only ? "yes" : "no",
-                      NULL};
-  int rc = exec_nmcli(add_args);
-  OPENSSL_cleanse(vpn_secrets, sizeof(vpn_secrets));
-  if (rc == 0)
-    printf("configured NetworkManager VPN '%s' (fingerprint: %.16s)\n", name,
-           fp);
+  int rc =
+      keyfile_out ? export_profile(profile, keyfile_out) : add_profile(profile);
+  g_key_file_unref(profile);
+  if (rc == 0) {
+    if (keyfile_out)
+      printf("wrote %s (key fingerprint: %.16s)\n", keyfile_out, fp);
+    else
+      printf("configured NetworkManager VPN '%s' (fingerprint: %.16s)\n", name,
+             fp);
+  }
   return rc;
 }
 
@@ -532,8 +568,14 @@ static int cmd_status(int argc, char **argv) {
       session_bus = true;
     else if (strcmp(argv[i], "--bus-name") == 0 && i + 1 < argc)
       bus_name = argv[++i];
-    else if (argv[i][0] != '-')
+    else if (argv[i][0] != '-' && !profile)
       profile = argv[i];
+    else {
+      fprintf(stderr,
+              "qlinq-vpn-nm: unknown or incomplete status option '%s'\n",
+              argv[i]);
+      return 1;
+    }
   }
 
   bool got_dbus = query_dbus_stats(session_bus, bus_name, raw_json);
@@ -568,7 +610,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     char b64[45];
-    char fp[QLINQ_VPN_FINGERPRINT_HEX_LEN];
+    char fp[QLINQ_VPN_FINGERPRINT_HEX_LEN] = {0};
     qlinq_vpn_encode_base64(key, b64);
     (void)qlinq_vpn_key_fingerprint(key, fp);
     OPENSSL_cleanse(key, sizeof(key));

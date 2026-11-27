@@ -18,6 +18,7 @@ struct ProfileEditView: View {
     @State private var dnsServers = "1.1.1.1, 8.8.8.8"
     @State private var showingKeyImport = false
     @State private var stagedKey: [UInt8]?
+    @State private var saveError: String?
 
     private var isNew: Bool { profileID == nil }
 
@@ -98,6 +99,14 @@ struct ProfileEditView: View {
                         .disabled(!canSave)
                 }
             }
+            .alert("Cannot save profile", isPresented: Binding(
+                get: { saveError != nil },
+                set: { if !$0 { saveError = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(saveError ?? "")
+            }
             .onAppear { loadCurrent() }
             .sheet(isPresented: $showingKeyImport) {
                 KeyImportView(stagedKey: $stagedKey)
@@ -139,19 +148,18 @@ struct ProfileEditView: View {
         )
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let id: UUID
+        let id = profileID ?? UUID()
+        if let key = stagedKey, !KeyStorage.save(key: key, for: id) {
+            saveError = "The VPN key could not be saved to Keychain. Check the app's signing and App Group configuration."
+            return
+        }
         if let existingID = profileID {
-            id = existingID
             profileStore.update(VPNProfile(id: existingID, name: trimmedName, serverConfig: config))
         } else {
-            let p = VPNProfile(name: trimmedName, serverConfig: config)
-            id = p.id
+            let p = VPNProfile(id: id, name: trimmedName, serverConfig: config)
             profileStore.add(p)
         }
 
-        if let key = stagedKey {
-            _ = KeyStorage.save(key: key, for: id)
-        }
         if profileStore.selectedID == id {
             Task { try? await vpnManager.updateConfig(config) }
         }

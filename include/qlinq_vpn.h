@@ -2,6 +2,7 @@
 #define QLINQ_VPN_H
 
 #include <stdbool.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -129,6 +130,7 @@ typedef struct {
   bool block_ipv6_leak;
   uint32_t fwmark;
   int borrowed_tun_fd;
+  /* session_start takes ownership on success; run closes on exit */
   bool close_borrowed_tun;
   qlinq_vpn_protect_fd_fn protect_fd;
   void *protect_user_data;
@@ -148,6 +150,7 @@ typedef struct qlinq_vpn_session qlinq_vpn_session_t;
 void qlinq_vpn_config_init(qlinq_vpn_config_t *cfg, qlinq_vpn_role_t role);
 
 bool qlinq_vpn_genkey(uint8_t key[QLINQ_VPN_KEY_BYTES]);
+/* create new 0600 key file; fail if path exists */
 bool qlinq_vpn_genkey_file(const char *path,
                            uint8_t key_out[QLINQ_VPN_KEY_BYTES]);
 bool qlinq_vpn_parse_key_text(const char *text,
@@ -179,10 +182,11 @@ size_t qlinq_vpn_ip_packet_len(const uint8_t *pkt, size_t len);
 void qlinq_vpn_clamp_tcp_mss(uint8_t *pkt, size_t len, uint16_t mtu);
 
 /* run session synchronously on caller thread until stopped or fatal error */
-int qlinq_vpn_run(const qlinq_vpn_config_t *cfg, volatile int *stop_flag,
-                  char *err_buf, size_t err_cap);
+int qlinq_vpn_run(const qlinq_vpn_config_t *cfg,
+                  volatile sig_atomic_t *stop_flag, char *err_buf,
+                  size_t err_cap);
 
-/* start background session thread for mobile/NM integration */
+/* start background session thread; callbacks must not block or destroy it */
 qlinq_vpn_session_t *qlinq_vpn_session_start(const qlinq_vpn_config_t *cfg,
                                              char *err_buf, size_t err_cap);
 bool qlinq_vpn_session_wait_connected(qlinq_vpn_session_t *s,

@@ -38,8 +38,8 @@ let project = Project(
                 base: [
                     "SWIFT_OBJC_BRIDGING_HEADER": "QlinqVPNTunnel/QlinqVPNTunnel-Bridging-Header.h",
                     "HEADER_SEARCH_PATHS": "$(SRCROOT)/../../include $(OPENSSL_IOS_PREFIX)/include",
-                    "LIBRARY_SEARCH_PATHS": "$(SRCROOT)/../.. $(SRCROOT)/../../deps/qlinq $(OPENSSL_IOS_PREFIX)/lib",
-                    "OTHER_LDFLAGS": "-lqlinq-vpn -lqlinq -lssl -lcrypto",
+                    "LIBRARY_SEARCH_PATHS": "$(SRCROOT)/build/$(PLATFORM_NAME) $(OPENSSL_IOS_PREFIX)/lib",
+                    "OTHER_LDFLAGS": "-lqlinq-vpn -lssl -lcrypto",
                 ]
             )
         ),
