@@ -1,0 +1,6 @@
+[VPN Connection]
+name=qlinq-vpn
+service=org.freedesktop.NetworkManager.qlinq-vpn
+program=/usr/libexec/nm-qlinq-vpn-service
+supports-multiple-connections=true
+supports-safe-private-file-access=true

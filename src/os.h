@@ -1,0 +1,40 @@
+#ifndef QLINQ_VPN_OS_H
+#define QLINQ_VPN_OS_H
+
+#include "qlinq_vpn.h"
+
+#include <net/if.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+
+#ifndef IFNAMSIZ
+#define IFNAMSIZ 16
+#endif
+
+int qlinq_vpn_os_tun_create(char if_name[IFNAMSIZ], const char *wanted_name);
+bool qlinq_vpn_os_tun_query_name(int fd, char if_name[IFNAMSIZ]);
+int qlinq_vpn_os_tun_set_mtu(const char *if_name, uint16_t mtu);
+ssize_t qlinq_vpn_os_tun_read(int fd, uint8_t *buf, size_t cap);
+ssize_t qlinq_vpn_os_tun_write(int fd, const uint8_t *buf, size_t len);
+bool qlinq_vpn_os_set_nonblocking(int fd);
+
+bool qlinq_vpn_os_resolve_host(const char *host, uint16_t port,
+                               char numeric_ip[128],
+                               struct sockaddr_storage *addr_out,
+                               socklen_t *len_out);
+
+bool qlinq_vpn_os_default_gw(char gw_out[64]);
+bool qlinq_vpn_os_default_ext_if(char if_out[IFNAMSIZ]);
+
+bool qlinq_vpn_os_setup_network(const qlinq_vpn_config_t *cfg,
+                                const char *if_name,
+                                const char *resolved_server_ip, char *err_buf,
+                                size_t err_cap);
+void qlinq_vpn_os_teardown_network(const qlinq_vpn_config_t *cfg,
+                                   const char *if_name,
+                                   const char *resolved_server_ip);
+
+#endif /* QLINQ_VPN_OS_H */

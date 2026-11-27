@@ -1,0 +1,41 @@
+# Native binaries and build artifacts
+/qlinq-vpn
+/libqlinq-vpn.a
+/libqlinq-vpn.a.tmp
+/t/test_core
+/clients/network-manager/nm-qlinq-vpn-service
+/clients/network-manager/qlinq-vpn-nm
+*.o
+*.d
+*.a
+*.so
+*.dylib
+
+# Local keys and connection secrets
+*.key
+*.nmconnection
+
+# Android Gradle / NDK / CMake outputs
+clients/android/.gradle/
+clients/android/.kotlin/
+clients/android/build/
+clients/android/local.properties
+clients/android/app/build/
+clients/android/app/.cxx/
+clients/android/app/release/
+
+# iOS Tuist / Xcode outputs
+clients/ios/*.xcodeproj
+clients/ios/*.xcworkspace
+clients/ios/Derived/
+clients/ios/Tuist/.build/
+xcuserdata/
+*.ipa
+*.xcarchive
+
+# Editor, OS, and Python caches
+.DS_Store
+.idea/
+.vscode/
+__pycache__/
+*.py[cod]
