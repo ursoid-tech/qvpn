@@ -5,7 +5,7 @@ androidxLifecycle = "2.10.0"
 androidxActivity = "1.13.0"
 androidxComposeBom = "2026.03.01"
 kotlin = "2.3.20"
-opensslPrefab = "3.3.2-beta-1"
+opensslPrefab = "3.6.2-3"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "androidxCore" }
@@ -17,7 +17,7 @@ androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "u
 androidx-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
 androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "androidxLifecycle" }
 androidx-lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "androidxLifecycle" }
-ndk-openssl = { module = "com.android.ndk.thirdparty:openssl", version.ref = "opensslPrefab" }
+ndk-openssl = { module = "io.github.ronickg:openssl", version.ref = "opensslPrefab" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "androidGradlePlugin" }

@@ -4,6 +4,24 @@ project(qlinq_vpn C)
 get_filename_component(QLINQ_VPN_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../../.." ABSOLUTE)
 set(QLINQ_DIR ${QLINQ_VPN_ROOT}/deps/qlinq)
 
+if(NOT EXISTS "${QLINQ_DIR}/scripts/prepare_picotls.py")
+  message(FATAL_ERROR "Missing transport sources in ${QLINQ_DIR}; run make bootstrap-deps")
+endif()
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+execute_process(
+  COMMAND "${Python3_EXECUTABLE}" "${QLINQ_DIR}/scripts/prepare_picotls.py"
+  RESULT_VARIABLE _prepare_picotls_rc
+)
+if(NOT _prepare_picotls_rc EQUAL 0)
+  message(FATAL_ERROR "Failed to apply or verify pinned Picotls patch")
+endif()
+
+add_custom_target(prepare_picotls
+  COMMAND "${Python3_EXECUTABLE}" "${QLINQ_DIR}/scripts/prepare_picotls.py"
+  COMMENT "Ensure pinned Picotls patch is applied"
+)
+
 set(QUICLY_SRCS
   ${QLINQ_DIR}/deps/quicly/lib/quicly.c
   ${QLINQ_DIR}/deps/quicly/lib/flexicast.c
@@ -81,6 +99,7 @@ set(QLINQ_ENGINE_SRCS
 )
 
 add_library(qlinq_deps OBJECT ${QUICLY_SRCS} ${NANORQ_SRCS})
+add_dependencies(qlinq_deps prepare_picotls)
 set_target_properties(qlinq_deps PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(qlinq_deps PRIVATE -O3 -std=c11 -w)
 
@@ -100,6 +119,7 @@ add_library(qlinq_vpn ${QLINQ_VPN_LIBRARY_TYPE}
   ${QLINQ_ENGINE_SRCS}
   $<TARGET_OBJECTS:qlinq_deps>
 )
+add_dependencies(qlinq_vpn prepare_picotls)
 
 foreach(tgt qlinq_deps qlinq_vpn)
   target_include_directories(${tgt} PRIVATE

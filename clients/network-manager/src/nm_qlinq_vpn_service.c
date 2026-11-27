@@ -94,6 +94,10 @@ static const gchar introspection_xml[] =
     "    <method name='GetStats'>"
     "      <arg name='json' type='s' direction='out'/>"
     "    </method>"
+    "    <method name='GetIdentity'>"
+    "      <arg name='id' type='s' direction='out'/>"
+    "      <arg name='uuid' type='s' direction='out'/>"
+    "    </method>"
     "  </interface>"
     "</node>";
 
@@ -106,6 +110,7 @@ typedef struct {
   guint32 state;
   bool persist;
   bool mock_tun;
+  bool reconnecting;
   gint session_state;
 
   qlinq_vpn_config_t cfg;
@@ -113,7 +118,10 @@ typedef struct {
   int tun_fd;
   char tun_ifname[IFNAMSIZ];
   char dns_list[128];
-  bool never_default;
+  char conn_id[65];
+  char conn_uuid[65];
+  bool never_default4;
+  bool never_default6;
   uint64_t connect_started_us;
 } nm_plugin_ctx_t;
 
@@ -166,6 +174,9 @@ static void teardown_tunnel(nm_plugin_ctx_t *ctx, bool to_stopped) {
     ctx->tun_fd = -1;
   }
   ctx->tun_ifname[0] = '\0';
+  ctx->conn_id[0] = '\0';
+  ctx->conn_uuid[0] = '\0';
+  ctx->reconnecting = false;
   OPENSSL_cleanse(&ctx->cfg, sizeof(ctx->cfg));
   if (to_stopped)
     emit_state(ctx, NM_VPN_STATE_STOPPED);
@@ -184,11 +195,32 @@ static const char *dict_lookup_str(GVariant *dict, const char *key) {
 }
 
 static bool extract_vpn_dicts(GVariant *connection, GVariant **data_out,
-                              GVariant **secrets_out, bool *never_default_out) {
+                              GVariant **secrets_out, bool *never_default4_out,
+                              bool *never_default6_out, char conn_id_out[65],
+                              char conn_uuid_out[65]) {
   *data_out = NULL;
   *secrets_out = NULL;
-  if (never_default_out)
-    *never_default_out = false;
+  if (never_default4_out)
+    *never_default4_out = false;
+  if (never_default6_out)
+    *never_default6_out = false;
+  if (conn_id_out)
+    conn_id_out[0] = '\0';
+  if (conn_uuid_out)
+    conn_uuid_out[0] = '\0';
+
+  GVariant *conn_meta =
+      g_variant_lookup_value(connection, "connection", G_VARIANT_TYPE("a{sv}"));
+  if (conn_meta) {
+    const char *cid = NULL;
+    const char *cuuid = NULL;
+    if (conn_id_out && g_variant_lookup(conn_meta, "id", "&s", &cid) && cid)
+      snprintf(conn_id_out, 65, "%s", cid);
+    if (conn_uuid_out && g_variant_lookup(conn_meta, "uuid", "&s", &cuuid) &&
+        cuuid)
+      snprintf(conn_uuid_out, 65, "%s", cuuid);
+    g_variant_unref(conn_meta);
+  }
 
   GVariant *vpn =
       g_variant_lookup_value(connection, "vpn", G_VARIANT_TYPE("a{sv}"));
@@ -199,14 +231,32 @@ static bool extract_vpn_dicts(GVariant *connection, GVariant **data_out,
   *secrets_out = g_variant_lookup_value(vpn, "secrets", NULL);
   g_variant_unref(vpn);
 
-  if (never_default_out) {
+  bool legacy_nd = false;
+  const char *nd_s = dict_lookup_str(*data_out, "never-default");
+  if (nd_s && (strcmp(nd_s, "yes") == 0 || strcmp(nd_s, "true") == 0 ||
+               strcmp(nd_s, "1") == 0))
+    legacy_nd = true;
+
+  if (never_default4_out) {
+    *never_default4_out = legacy_nd;
     GVariant *ip4 =
         g_variant_lookup_value(connection, "ipv4", G_VARIANT_TYPE("a{sv}"));
     if (ip4) {
       gboolean nd = FALSE;
-      if (g_variant_lookup(ip4, "never-default", "b", &nd) && nd)
-        *never_default_out = true;
+      if (g_variant_lookup(ip4, "never-default", "b", &nd))
+        *never_default4_out = nd ? true : false;
       g_variant_unref(ip4);
+    }
+  }
+  if (never_default6_out) {
+    *never_default6_out = legacy_nd;
+    GVariant *ip6 =
+        g_variant_lookup_value(connection, "ipv6", G_VARIANT_TYPE("a{sv}"));
+    if (ip6) {
+      gboolean nd = FALSE;
+      if (g_variant_lookup(ip6, "never-default", "b", &nd))
+        *never_default6_out = nd ? true : false;
+      g_variant_unref(ip6);
     }
   }
   return *data_out != NULL;
@@ -225,9 +275,12 @@ static bool parse_nm_connection(nm_plugin_ctx_t *ctx, GVariant *connection,
                                 char *err_buf, size_t err_cap) {
   GVariant *data_dict = NULL;
   GVariant *secrets_dict = NULL;
-  bool never_default = false;
-  if (!extract_vpn_dicts(connection, &data_dict, &secrets_dict,
-                         &never_default)) {
+  bool never_default4 = false;
+  bool never_default6 = false;
+  char conn_id[65] = {0};
+  char conn_uuid[65] = {0};
+  if (!extract_vpn_dicts(connection, &data_dict, &secrets_dict, &never_default4,
+                         &never_default6, conn_id, conn_uuid)) {
     snprintf(err_buf, err_cap, "missing vpn.data dictionary in NM connection");
     if (data_dict)
       g_variant_unref(data_dict);
@@ -347,13 +400,11 @@ static bool parse_nm_connection(nm_plugin_ctx_t *ctx, GVariant *connection,
   snprintf(ctx->dns_list, sizeof(ctx->dns_list), "%s",
            (dns_s && *dns_s) ? dns_s : "1.1.1.1,8.8.8.8");
 
-  const char *nd_s = dict_lookup_str(data_dict, "never-default");
-  if (nd_s && (strcmp(nd_s, "yes") == 0 || strcmp(nd_s, "true") == 0 ||
-               strcmp(nd_s, "1") == 0))
-    never_default = true;
-
   ctx->cfg = cfg;
-  ctx->never_default = never_default;
+  ctx->never_default4 = never_default4;
+  ctx->never_default6 = never_default6;
+  memcpy(ctx->conn_id, conn_id, sizeof(ctx->conn_id));
+  memcpy(ctx->conn_uuid, conn_uuid, sizeof(ctx->conn_uuid));
   ok = true;
 
 done:
@@ -404,7 +455,7 @@ static void publish_nm_ip_configs(nm_plugin_ctx_t *ctx) {
                         g_variant_new_uint32(ptp4.s_addr));
   g_variant_builder_add(&ip4, "{sv}", "prefix", g_variant_new_uint32(32U));
   g_variant_builder_add(&ip4, "{sv}", "never-default",
-                        g_variant_new_boolean(ctx->never_default));
+                        g_variant_new_boolean(ctx->never_default4));
 
   GVariantBuilder dns_arr;
   g_variant_builder_init(&dns_arr, G_VARIANT_TYPE("au"));
@@ -445,7 +496,7 @@ static void publish_nm_ip_configs(nm_plugin_ctx_t *ctx) {
         g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, &ptp6, 16, 1));
     g_variant_builder_add(&ip6, "{sv}", "prefix", g_variant_new_uint32(128U));
     g_variant_builder_add(&ip6, "{sv}", "never-default",
-                          g_variant_new_boolean(ctx->never_default));
+                          g_variant_new_boolean(ctx->never_default6));
     GVariantBuilder dns6;
     g_variant_builder_init(&dns6, G_VARIANT_TYPE("aay"));
     size_t dns6_n = 0;
@@ -489,17 +540,28 @@ static gboolean poll_session_status(gpointer user_data) {
     return G_SOURCE_REMOVE;
   }
 
+  if (ctx->state == NM_VPN_STATE_STARTED &&
+      (session_state == QLINQ_VPN_STATE_RECONNECTING || !st.connected)) {
+    ctx->connect_started_us = (uint64_t)g_get_monotonic_time();
+    ctx->reconnecting = true;
+    emit_state(ctx, NM_VPN_STATE_STARTING);
+    return G_SOURCE_CONTINUE;
+  }
+
   if (ctx->state == NM_VPN_STATE_STARTING) {
-    if (st.connected) {
+    if (st.connected && session_state == QLINQ_VPN_STATE_CONNECTED) {
+      ctx->reconnecting = false;
       publish_nm_ip_configs(ctx);
       emit_state(ctx, NM_VPN_STATE_STARTED);
       return G_SOURCE_CONTINUE;
     }
+    uint64_t timeout_ms = ctx->reconnecting ? 30000ULL : 15000ULL;
     uint64_t elapsed_ms =
         (uint64_t)(g_get_monotonic_time() - (gint64)ctx->connect_started_us) /
         1000ULL;
-    if (elapsed_ms > 15000ULL) {
+    if (elapsed_ms > timeout_ms) {
       emit_failure(ctx, NM_VPN_FAILURE_CONNECT_FAILED);
+      ctx->poll_timer_id = 0;
       teardown_tunnel(ctx, true);
       return G_SOURCE_REMOVE;
     }
@@ -528,7 +590,11 @@ static void start_connection_attempt(nm_plugin_ctx_t *ctx, GVariant *connection,
   if (ctx->session)
     teardown_tunnel(ctx, true);
   ctx->cfg = parsed.cfg;
-  ctx->never_default = parsed.never_default;
+  ctx->never_default4 = parsed.never_default4;
+  ctx->never_default6 = parsed.never_default6;
+  ctx->reconnecting = false;
+  memcpy(ctx->conn_id, parsed.conn_id, sizeof(ctx->conn_id));
+  memcpy(ctx->conn_uuid, parsed.conn_uuid, sizeof(ctx->conn_uuid));
   memcpy(ctx->dns_list, parsed.dns_list, sizeof(ctx->dns_list));
   OPENSSL_cleanse(&parsed.cfg, sizeof(parsed.cfg));
   ctx->cfg.state_cb = on_session_state;
@@ -582,17 +648,23 @@ static void handle_method_call(GDBusConnection *connection, const gchar *sender,
   (void)object_path;
   nm_plugin_ctx_t *ctx = user_data;
 
-  if (strcmp(interface_name, QLINQ_VPN_DBUS_INTERFACE_STATS) == 0 &&
-      strcmp(method_name, "GetStats") == 0) {
-    qlinq_vpn_stats_t st;
-    memset(&st, 0, sizeof(st));
-    if (ctx->session)
-      qlinq_vpn_session_get_stats(ctx->session, &st);
-    char json[4096];
-    qlinq_vpn_format_stats_json(&st, json, sizeof(json));
-    g_dbus_method_invocation_return_value(invocation,
-                                          g_variant_new("(s)", json));
-    return;
+  if (strcmp(interface_name, QLINQ_VPN_DBUS_INTERFACE_STATS) == 0) {
+    if (strcmp(method_name, "GetStats") == 0) {
+      qlinq_vpn_stats_t st;
+      memset(&st, 0, sizeof(st));
+      if (ctx->session)
+        qlinq_vpn_session_get_stats(ctx->session, &st);
+      char json[4096];
+      qlinq_vpn_format_stats_json(&st, json, sizeof(json));
+      g_dbus_method_invocation_return_value(invocation,
+                                            g_variant_new("(s)", json));
+      return;
+    }
+    if (strcmp(method_name, "GetIdentity") == 0) {
+      g_dbus_method_invocation_return_value(
+          invocation, g_variant_new("(ss)", ctx->conn_id, ctx->conn_uuid));
+      return;
+    }
   }
 
   if (strcmp(method_name, "NeedSecrets") == 0) {
@@ -600,9 +672,9 @@ static void handle_method_call(GDBusConnection *connection, const gchar *sender,
     GVariant *data_dict = NULL;
     GVariant *secrets_dict = NULL;
     uint8_t key[QLINQ_VPN_KEY_BYTES];
-    bool have_key =
-        extract_vpn_dicts(settings, &data_dict, &secrets_dict, NULL) &&
-        resolve_secret_key(data_dict, secrets_dict, key);
+    bool have_key = extract_vpn_dicts(settings, &data_dict, &secrets_dict, NULL,
+                                      NULL, NULL, NULL) &&
+                    resolve_secret_key(data_dict, secrets_dict, key);
     OPENSSL_cleanse(key, sizeof(key));
     if (data_dict)
       g_variant_unref(data_dict);

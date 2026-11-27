@@ -290,6 +290,73 @@ bool qlinq_vpn_os_resolve_host(const char *host, uint16_t port,
   return ok;
 }
 
+#ifdef __linux__
+static bool linux_default_route_attr(const char *attr, char *out, size_t cap) {
+  int pfd[2];
+  if (pipe(pfd) != 0)
+    return false;
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pfd[0]);
+    close(pfd[1]);
+    return false;
+  }
+  if (pid == 0) {
+    close(pfd[0]);
+    (void)dup2(pfd[1], STDOUT_FILENO);
+    if (pfd[1] > 2)
+      close(pfd[1]);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      (void)dup2(devnull, STDERR_FILENO);
+      if (devnull > 2)
+        close(devnull);
+    }
+    char *const argv[] = {"ip", "route", "show", "default", NULL};
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  close(pfd[1]);
+  char buf[4096];
+  size_t used = 0;
+  while (used + 1 < sizeof(buf)) {
+    ssize_t n = read(pfd[0], buf + used, sizeof(buf) - 1 - used);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    used += (size_t)n;
+  }
+  close(pfd[0]);
+  buf[used] = '\0';
+
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    return false;
+
+  bool in_default = false;
+  char *save = NULL;
+  for (char *tok = strtok_r(buf, " \t\r\n", &save); tok;
+       tok = strtok_r(NULL, " \t\r\n", &save)) {
+    if (strcmp(tok, "default") == 0 || strcmp(tok, "0.0.0.0/0") == 0) {
+      in_default = true;
+      continue;
+    }
+    if (in_default && strcmp(tok, attr) == 0) {
+      char *val = strtok_r(NULL, " \t\r\n", &save);
+      if (!val || !val[0] || strlen(val) >= cap)
+        return false;
+      strcpy(out, val);
+      return true;
+    }
+  }
+  return false;
+}
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 static bool read_shell_first_token(const char *cmd, char *out, size_t cap) {
   FILE *fp = popen(cmd, "r");
   if (!fp)
@@ -307,12 +374,11 @@ static bool read_shell_first_token(const char *cmd, char *out, size_t cap) {
   strcpy(out, line);
   return true;
 }
+#endif
 
 bool qlinq_vpn_os_default_gw(char gw_out[64]) {
 #ifdef __linux__
-  return read_shell_first_token(
-      "ip route show default 2>/dev/null | awk '/default/{print $3; exit}'",
-      gw_out, 64);
+  return linux_default_route_attr("via", gw_out, 64);
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
   return read_shell_first_token(
       "route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}'",
@@ -325,9 +391,7 @@ bool qlinq_vpn_os_default_gw(char gw_out[64]) {
 
 bool qlinq_vpn_os_default_ext_if(char if_out[IFNAMSIZ]) {
 #ifdef __linux__
-  return read_shell_first_token(
-      "ip route show default 2>/dev/null | awk '/default/{print $5; exit}'",
-      if_out, IFNAMSIZ);
+  return linux_default_route_attr("dev", if_out, IFNAMSIZ);
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
   return read_shell_first_token(
       "route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}'",
@@ -376,7 +440,8 @@ enum {
   NET_SUPPRESS4 = 1U << 7,
   NET_ROUTE6 = 1U << 8,
   NET_RULE6 = 1U << 9,
-  NET_SUPPRESS6 = 1U << 10
+  NET_SUPPRESS6 = 1U << 10,
+  NET_LINK = 1U << 11
 };
 
 #ifdef __linux__
@@ -400,6 +465,8 @@ static bool change_network(const qlinq_vpn_config_t *cfg, const char *if_name,
   snprintf(priority, sizeof(priority), "%u", 10001U + table % 10000U * 2U);
   char *op = add ? "add" : "delete";
   char *fwop = add ? "-A" : "-D";
+  char *link[] = {
+      "ip", "link", "set", "dev", (char *)if_name, add ? "up" : "down", NULL};
   char *addr4[] = {"ip",   "addr",
                    op,     (char *)cfg->local_tun_ip,
                    "peer", (char *)cfg->remote_tun_ip,
@@ -459,6 +526,8 @@ static bool change_network(const qlinq_vpn_config_t *cfg, const char *if_name,
   } commands[] = {
       {NET_ADDR4, addr4, true},
       {NET_ADDR6, addr6, cfg->block_ipv6_leak},
+      /* bring TUN up before installing default routes referencing it */
+      {NET_LINK, link, true},
       {NET_NAT, nat, cfg->role == QLINQ_VPN_ROLE_SERVER},
       {NET_FORWARD_OUT, fwd_out, cfg->role == QLINQ_VPN_ROLE_SERVER},
       {NET_FORWARD_IN, fwd_in, cfg->role == QLINQ_VPN_ROLE_SERVER},
@@ -527,15 +596,8 @@ bool qlinq_vpn_os_setup_network(const qlinq_vpn_config_t *cfg,
   if (!change_network(cfg, if_name, state, true)) {
     if (err_buf && err_cap)
       snprintf(err_buf, err_cap,
-               "failed to configure tunnel addresses, firewall, or IPv4/IPv6 "
-               "routes");
-    qlinq_vpn_os_teardown_network(cfg, if_name, resolved_server_ip, state);
-    return false;
-  }
-  char *up[] = {"ip", "link", "set", "dev", (char *)if_name, "up", NULL};
-  if (run_argv(up, false) != 0) {
-    if (err_buf && err_cap)
-      snprintf(err_buf, err_cap, "failed to bring up %s", if_name);
+               "failed to configure tunnel addresses, link, firewall, or "
+               "IPv4/IPv6 routes");
     qlinq_vpn_os_teardown_network(cfg, if_name, resolved_server_ip, state);
     return false;
   }

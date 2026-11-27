@@ -42,6 +42,7 @@ git -C "$target" submodule foreach --quiet --recursive '
         } ;;
     esac
 '
-# verify recorded picotls patch state
+# apply and verify recorded picotls patch state
+python3 "$target/scripts/prepare_picotls.py"
 python3 "$target/scripts/prepare_picotls.py" --check
 printf '%s\n' "Transport dependency ready at $revision"

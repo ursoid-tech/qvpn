@@ -5,6 +5,7 @@ struct DisconnectInfo: Codable {
         case stoppedByUser
         case handshakeFailed
         case connectFailed
+        case connectionLost
     }
 
     let code: Code
@@ -20,6 +21,8 @@ struct DisconnectInfo: Codable {
             return "QUIC / mTLS handshake failed"
         case .connectFailed:
             return "Unable to reach qlinq-vpn server"
+        case .connectionLost:
+            return "VPN connection lost"
         }
     }
 

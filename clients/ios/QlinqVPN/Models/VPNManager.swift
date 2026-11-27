@@ -90,7 +90,7 @@ final class VPNManager: ObservableObject {
     }
 
     func refreshStats() async {
-        guard status == .connected,
+        guard status == .connected || status == .reasserting,
               let session = manager?.connection as? NETunnelProviderSession
         else {
             liveStats = nil

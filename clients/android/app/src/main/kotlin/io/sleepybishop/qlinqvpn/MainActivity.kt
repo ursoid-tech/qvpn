@@ -538,6 +538,10 @@ fun MainScreen() {
                             QlinqVpnService.stop(context)
                         } else {
                             persistAll()
+                            if (Prefs.parseDnsList(dnsRaw) == null) {
+                                feedback = "Invalid DNS server list: enter valid IPv4 or IPv6 addresses"
+                                return@Button
+                            }
                             feedback = null
                             val prep = VpnService.prepare(context)
                             if (prep != null) {

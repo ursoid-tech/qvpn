@@ -1,5 +1,6 @@
 #include "qlinq_vpn.h"
 #include "crypto.h"
+#include "os.h"
 #include "../clients/ios/QlinqVPNTunnel/QlinqVpnBridge.h"
 
 #include <arpa/inet.h>
@@ -47,9 +48,30 @@ static void on_rx_packet(const uint8_t *pkt, size_t len, void *ud) {
   pthread_mutex_unlock(&b->mu);
 }
 
+typedef struct {
+  rx_box_t rx;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  bool saw_connected;
+  bool saw_reconnecting;
+} ios_test_ctx_t;
+
 static void on_ios_rx_packet(const uint8_t *pkt, size_t len, int af, void *ud) {
   (void)af;
-  on_rx_packet(pkt, len, ud);
+  ios_test_ctx_t *ctx = ud;
+  on_rx_packet(pkt, len, &ctx->rx);
+}
+
+static void on_ios_state(int state, const char *detail, void *ud) {
+  (void)detail;
+  ios_test_ctx_t *ctx = ud;
+  pthread_mutex_lock(&ctx->mu);
+  if (state == QLINQ_VPN_STATE_CONNECTED)
+    ctx->saw_connected = true;
+  if (state == QLINQ_VPN_STATE_RECONNECTING)
+    ctx->saw_reconnecting = true;
+  pthread_cond_broadcast(&ctx->cv);
+  pthread_mutex_unlock(&ctx->mu);
 }
 
 static bool box_wait_count(rx_box_t *b, size_t target, uint32_t timeout_ms) {
@@ -459,9 +481,13 @@ static void test_ios_bridge(uint16_t port) {
   uint8_t key[QLINQ_VPN_KEY_BYTES];
   assert(qlinq_vpn_genkey(key));
 
-  rx_box_t srv_rx, ios_rx;
+  rx_box_t srv_rx;
+  ios_test_ctx_t ios_ctx;
+  memset(&ios_ctx, 0, sizeof(ios_ctx));
   box_init(&srv_rx);
-  box_init(&ios_rx);
+  box_init(&ios_ctx.rx);
+  pthread_mutex_init(&ios_ctx.mu, NULL);
+  pthread_cond_init(&ios_ctx.cv, NULL);
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
@@ -480,14 +506,18 @@ static void test_ios_bridge(uint16_t port) {
   assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
 
   char resolved[128] = {0};
-  qlinq_vpn_ios_handle_t *ios =
-      qlinq_vpn_ios_start("127.0.0.1", port, key, "fixedrate", false, 1380,
-                          "/tmp", on_ios_rx_packet, &ios_rx, err, sizeof(err));
+  qlinq_vpn_ios_handle_t *ios = qlinq_vpn_ios_start(
+      "127.0.0.1", port, key, "fixedrate", false, 1380, "/tmp",
+      on_ios_rx_packet, on_ios_state, &ios_ctx, err, sizeof(err));
   assert(ios != NULL);
   assert(qlinq_vpn_ios_wait_ready(ios, 5000, resolved, sizeof(resolved), err,
                                   sizeof(err)));
   assert(strcmp(resolved, "127.0.0.1") == 0);
   assert(qlinq_vpn_ios_is_connected(ios));
+  assert(qlinq_vpn_ios_get_state(ios) == QLINQ_VPN_STATE_CONNECTED);
+  pthread_mutex_lock(&ios_ctx.mu);
+  assert(ios_ctx.saw_connected);
+  pthread_mutex_unlock(&ios_ctx.mu);
 
   struct timespec nap = {.tv_sec = 0, .tv_nsec = 60000000L};
   nanosleep(&nap, NULL);
@@ -498,18 +528,35 @@ static void test_ios_bridge(uint16_t port) {
   assert(box_wait_count(&srv_rx, 1, 3000));
 
   assert(qlinq_vpn_session_inject_packet(srv, pkt, plen));
-  assert(box_wait_count(&ios_rx, 1, 3000));
+  assert(box_wait_count(&ios_ctx.rx, 1, 3000));
 
   char ios_json[2048];
   size_t ij_len = qlinq_vpn_ios_stats_json(ios, ios_json, sizeof(ios_json));
   assert(ij_len > 0 && strstr(ios_json, "\"connected\":true") != NULL);
   assert(strstr(ios_json, "\"paths\":[{") != NULL);
 
-  qlinq_vpn_ios_stop(ios);
+  /* stopping server must propagate RECONNECTING state through iOS bridge */
   qlinq_vpn_session_destroy(srv);
-  box_destroy(&ios_rx);
+  struct timespec dl;
+  clock_gettime(CLOCK_REALTIME, &dl);
+  dl.tv_sec += 3;
+  pthread_mutex_lock(&ios_ctx.mu);
+  while (!ios_ctx.saw_reconnecting) {
+    if (pthread_cond_timedwait(&ios_ctx.cv, &ios_ctx.mu, &dl) != 0)
+      break;
+  }
+  bool got_reconnecting = ios_ctx.saw_reconnecting;
+  pthread_mutex_unlock(&ios_ctx.mu);
+  assert(got_reconnecting);
+  assert(qlinq_vpn_ios_get_state(ios) == QLINQ_VPN_STATE_RECONNECTING);
+  assert(!qlinq_vpn_ios_is_connected(ios));
+
+  qlinq_vpn_ios_stop(ios);
+  pthread_cond_destroy(&ios_ctx.cv);
+  pthread_mutex_destroy(&ios_ctx.mu);
+  box_destroy(&ios_ctx.rx);
   box_destroy(&srv_rx);
-  printf("ok 4 - iOS C bridge end-to-end packet flow\n");
+  printf("ok 4 - iOS C bridge packet flow and native state propagation\n");
 }
 
 static void test_iface_loop_filter(void) {
@@ -631,11 +678,55 @@ static void on_failure_state(qlinq_vpn_state_t state, const char *detail,
     (*(unsigned *)user_data)++;
 }
 
+typedef struct {
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  unsigned connected_count;
+  unsigned reconnecting_count;
+  unsigned failed_count;
+  char last_detail[128];
+} state_counter_t;
+
+static void on_state_counter(qlinq_vpn_state_t state, const char *detail,
+                             void *user_data) {
+  state_counter_t *c = user_data;
+  pthread_mutex_lock(&c->mu);
+  if (state == QLINQ_VPN_STATE_CONNECTED)
+    c->connected_count++;
+  if (state == QLINQ_VPN_STATE_RECONNECTING)
+    c->reconnecting_count++;
+  if (state == QLINQ_VPN_STATE_FAILED) {
+    c->failed_count++;
+    snprintf(c->last_detail, sizeof(c->last_detail), "%s",
+             detail ? detail : "");
+  }
+  pthread_cond_broadcast(&c->cv);
+  pthread_mutex_unlock(&c->mu);
+}
+
 static void test_session_validation_and_cleanup(void) {
   qlinq_vpn_config_t cfg;
   char err[256] = {0};
   qlinq_vpn_config_init(&cfg, QLINQ_VPN_ROLE_CLIENT);
   cfg.configure_os_network = false;
+
+  /* unprovisioned all-zero key must be rejected across entry points */
+  snprintf(cfg.server_host, sizeof(cfg.server_host), "127.0.0.1");
+  assert(!qlinq_vpn_session_start(&cfg, err, sizeof(err)));
+  assert(strstr(err, "not provisioned") != NULL);
+  assert(qlinq_vpn_client_test(&cfg, 1000, err, sizeof(err)) != 0);
+  assert(qlinq_vpn_run(&cfg, NULL, err, sizeof(err)) != 0);
+
+  uint8_t zero_parsed[QLINQ_VPN_KEY_BYTES];
+  assert(!qlinq_vpn_parse_key_text(
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", zero_parsed));
+  assert(!qlinq_vpn_parse_key_text(
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      zero_parsed));
+
+  assert(qlinq_vpn_genkey(cfg.key));
+  memset(cfg.server_host, 0, sizeof(cfg.server_host));
+
   cfg.uplink_count = QLINQ_VPN_MAX_UPLINKS + 1;
   assert(!qlinq_vpn_session_start(&cfg, err, sizeof(err)));
   cfg.uplink_count = 0;
@@ -661,8 +752,374 @@ static void test_session_validation_and_cleanup(void) {
   assert(failures >= 1);
   assert(fcntl(tun_pipe[0], F_GETFD) == -1 && errno == EBADF);
   close(tun_pipe[1]);
-  printf("ok 6 - session validation, failure notification, and descriptor "
-         "cleanup\n");
+  printf(
+      "ok 6 - key provisioning, session validation, and descriptor cleanup\n");
+}
+
+static void test_delivery_mode_compatibility(uint16_t port) {
+  uint8_t key[QLINQ_VPN_KEY_BYTES];
+  assert(qlinq_vpn_genkey(key));
+
+  rx_box_t srv_rx, cli_rx;
+  box_init(&srv_rx);
+  box_init(&cli_rx);
+
+  qlinq_vpn_config_t srv_cfg;
+  qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
+  srv_cfg.port = port;
+  srv_cfg.mode = QLINQ_VPN_MODE_FIXEDRATE;
+  srv_cfg.multipath = false;
+  srv_cfg.configure_os_network = false;
+  srv_cfg.tun_output = on_rx_packet;
+  srv_cfg.tun_output_user_data = &srv_rx;
+
+  char err[256] = {0};
+  qlinq_vpn_session_t *srv =
+      qlinq_vpn_session_start(&srv_cfg, err, sizeof(err));
+  assert(srv != NULL);
+  assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
+
+  /* connect valid fixedrate client first */
+  qlinq_vpn_config_t good_cfg;
+  qlinq_vpn_config_init(&good_cfg, QLINQ_VPN_ROLE_CLIENT);
+  memcpy(good_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(good_cfg.server_host, sizeof(good_cfg.server_host), "127.0.0.1");
+  good_cfg.port = port;
+  good_cfg.mode = QLINQ_VPN_MODE_FIXEDRATE;
+  good_cfg.multipath = false;
+  good_cfg.configure_os_network = false;
+  good_cfg.fwmark = 0;
+  good_cfg.tun_output = on_rx_packet;
+  good_cfg.tun_output_user_data = &cli_rx;
+
+  qlinq_vpn_session_t *good_cli =
+      qlinq_vpn_session_start(&good_cfg, err, sizeof(err));
+  assert(good_cli != NULL);
+  assert(qlinq_vpn_session_wait_connected(good_cli, 5000, err, sizeof(err)));
+
+  /* mismatched handshake test must fail with mode mismatch */
+  qlinq_vpn_config_t bad_cfg = good_cfg;
+  bad_cfg.mode = QLINQ_VPN_MODE_RELIABLE;
+  bad_cfg.tun_output = NULL;
+  assert(qlinq_vpn_client_test(&bad_cfg, 3000, err, sizeof(err)) != 0);
+  assert(strstr(err, "delivery mode") != NULL);
+
+  /* mismatched session must fail without ever reporting CONNECTED */
+  state_counter_t bad_states = {0};
+  pthread_mutex_init(&bad_states.mu, NULL);
+  pthread_cond_init(&bad_states.cv, NULL);
+  bad_cfg.state_cb = on_state_counter;
+  bad_cfg.state_user_data = &bad_states;
+  qlinq_vpn_session_t *bad_cli =
+      qlinq_vpn_session_start(&bad_cfg, err, sizeof(err));
+  assert(bad_cli != NULL);
+  assert(!qlinq_vpn_session_wait_connected(bad_cli, 3000, err, sizeof(err)));
+  assert(strstr(err, "delivery mode") != NULL);
+  pthread_mutex_lock(&bad_states.mu);
+  assert(bad_states.connected_count == 0);
+  assert(bad_states.failed_count >= 1);
+  pthread_mutex_unlock(&bad_states.mu);
+  qlinq_vpn_session_destroy(bad_cli);
+  pthread_cond_destroy(&bad_states.cv);
+  pthread_mutex_destroy(&bad_states.mu);
+
+  /* original compatible client must still pass bidirectional traffic */
+  uint8_t pkt[64];
+  size_t plen = build_ipv4_tcp_syn(pkt, 1460);
+  assert(qlinq_vpn_session_inject_packet(good_cli, pkt, plen));
+  assert(box_wait_count(&srv_rx, 1, 3000));
+  assert(qlinq_vpn_session_inject_packet(srv, pkt, plen));
+  assert(box_wait_count(&cli_rx, 1, 3000));
+
+  qlinq_vpn_session_destroy(good_cli);
+  qlinq_vpn_session_destroy(srv);
+  box_destroy(&cli_rx);
+  box_destroy(&srv_rx);
+  printf("ok 8 - delivery-mode compatibility verified before Connected\n");
+}
+
+static void test_tun_fd_burst_retention(uint16_t port) {
+  uint8_t key[QLINQ_VPN_KEY_BYTES];
+  assert(qlinq_vpn_genkey(key));
+
+  int sv[2];
+  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+  int sndbuf = 512 * 1024;
+  (void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+  (void)setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &sndbuf, sizeof(sndbuf));
+
+  rx_box_t srv_rx;
+  box_init(&srv_rx);
+
+  qlinq_vpn_config_t srv_cfg;
+  qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
+  srv_cfg.port = port;
+  srv_cfg.mode = QLINQ_VPN_MODE_RELIABLE;
+  srv_cfg.multipath = false;
+  srv_cfg.configure_os_network = false;
+  srv_cfg.tun_output = on_rx_packet;
+  srv_cfg.tun_output_user_data = &srv_rx;
+
+  char err[256] = {0};
+  qlinq_vpn_session_t *srv =
+      qlinq_vpn_session_start(&srv_cfg, err, sizeof(err));
+  assert(srv != NULL);
+  assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
+
+  qlinq_vpn_config_t cli_cfg;
+  qlinq_vpn_config_init(&cli_cfg, QLINQ_VPN_ROLE_CLIENT);
+  memcpy(cli_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(cli_cfg.server_host, sizeof(cli_cfg.server_host), "127.0.0.1");
+  cli_cfg.port = port;
+  cli_cfg.mode = QLINQ_VPN_MODE_RELIABLE;
+  cli_cfg.multipath = false;
+  cli_cfg.configure_os_network = false;
+  cli_cfg.fwmark = 0;
+  cli_cfg.borrowed_tun_fd = sv[1];
+  cli_cfg.close_borrowed_tun = true;
+
+  qlinq_vpn_session_t *cli =
+      qlinq_vpn_session_start(&cli_cfg, err, sizeof(err));
+  assert(cli != NULL);
+  assert(qlinq_vpn_session_wait_connected(cli, 5000, err, sizeof(err)));
+
+  struct timespec nap = {.tv_sec = 0, .tv_nsec = 50000000L};
+  nanosleep(&nap, NULL);
+
+  const size_t total = 96U;
+  uint8_t pkt[64];
+  size_t plen = build_ipv4_tcp_syn(pkt, 1460);
+  for (size_t i = 0; i < total; i++) {
+    assert(write(sv[0], pkt, plen) == (ssize_t)plen);
+  }
+  assert(box_wait_count(&srv_rx, total, 5000));
+
+  qlinq_vpn_stats_t st;
+  qlinq_vpn_session_get_stats(cli, &st);
+  assert(st.dropped_packets == 0);
+
+  close(sv[0]);
+  qlinq_vpn_session_destroy(cli);
+  qlinq_vpn_session_destroy(srv);
+  box_destroy(&srv_rx);
+  printf("ok 9 - TUN descriptor forwarding retains packets without drops\n");
+}
+
+#ifdef __linux__
+static qlinq_vpn_test_iface_t make_test_iface(const char *ip, uint32_t idx,
+                                              const char *name) {
+  qlinq_vpn_test_iface_t item;
+  memset(&item, 0, sizeof(item));
+  struct sockaddr_in *sin = (struct sockaddr_in *)&item.addr;
+  sin->sin_family = AF_INET;
+  assert(inet_pton(AF_INET, ip, &sin->sin_addr) == 1);
+  item.ifindex = idx;
+  snprintf(item.ifname, sizeof(item.ifname), "%s", name);
+  return item;
+}
+
+static bool stats_has_addr(const qlinq_vpn_stats_t *st, const char *addr) {
+  for (size_t i = 0; i < st->path_count; i++) {
+    if (strcmp(st->paths[i].local_address, addr) == 0)
+      return true;
+  }
+  return false;
+}
+
+static void test_multipath_handoff(uint16_t port) {
+  /* probe whether alternate 127.0.0.x addresses are bindable on lo */
+  int probe = socket(AF_INET, SOCK_DGRAM, 0);
+  assert(probe >= 0);
+  struct sockaddr_in test_sin;
+  memset(&test_sin, 0, sizeof(test_sin));
+  test_sin.sin_family = AF_INET;
+  assert(inet_pton(AF_INET, "127.0.0.2", &test_sin.sin_addr) == 1);
+  if (bind(probe, (const struct sockaddr *)&test_sin, sizeof(test_sin)) != 0) {
+    close(probe);
+    printf("ok 10 - SKIP multipath handoff test (127.0.0.2 not bindable)\n");
+    return;
+  }
+  close(probe);
+
+  uint32_t lo_idx = if_nametoindex("lo");
+  uint8_t key[QLINQ_VPN_KEY_BYTES];
+  assert(qlinq_vpn_genkey(key));
+
+  qlinq_vpn_config_t srv_cfg;
+  qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
+  srv_cfg.port = port;
+  srv_cfg.multipath = false;
+  srv_cfg.configure_os_network = false;
+
+  char err[256] = {0};
+  qlinq_vpn_session_t *srv =
+      qlinq_vpn_session_start(&srv_cfg, err, sizeof(err));
+  assert(srv != NULL);
+  assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
+
+  /* fill all 4 path slots: wildcard slot 0 + 3 discovered interfaces */
+  qlinq_vpn_test_iface_t initial[3] = {
+      make_test_iface("127.0.0.2", lo_idx, "lo"),
+      make_test_iface("127.0.0.3", lo_idx, "lo"),
+      make_test_iface("127.0.0.4", lo_idx, "lo"),
+  };
+  qlinq_vpn_test_set_ifaces(initial, 3, true);
+
+  qlinq_vpn_config_t cli_cfg;
+  qlinq_vpn_config_init(&cli_cfg, QLINQ_VPN_ROLE_CLIENT);
+  memcpy(cli_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(cli_cfg.server_host, sizeof(cli_cfg.server_host), "127.0.0.1");
+  cli_cfg.port = port;
+  cli_cfg.multipath = true;
+  cli_cfg.configure_os_network = false;
+  cli_cfg.fwmark = 0;
+
+  qlinq_vpn_session_t *cli =
+      qlinq_vpn_session_start(&cli_cfg, err, sizeof(err));
+  assert(cli != NULL);
+  assert(qlinq_vpn_session_wait_connected(cli, 5000, err, sizeof(err)));
+
+  qlinq_vpn_stats_t st;
+  bool full = false;
+  for (int i = 0; i < 30; i++) {
+    qlinq_vpn_session_get_stats(cli, &st);
+    if (st.path_count == 4 && stats_has_addr(&st, "127.0.0.2")) {
+      full = true;
+      break;
+    }
+    struct timespec nap = {.tv_sec = 0, .tv_nsec = 100000000L};
+    nanosleep(&nap, NULL);
+  }
+  assert(full);
+
+  /* replace 127.0.0.2 with 127.0.0.5; vanished slot must retire so .5 joins */
+  qlinq_vpn_test_iface_t handoff[3] = {
+      make_test_iface("127.0.0.3", lo_idx, "lo"),
+      make_test_iface("127.0.0.4", lo_idx, "lo"),
+      make_test_iface("127.0.0.5", lo_idx, "lo"),
+  };
+  qlinq_vpn_test_set_ifaces(handoff, 3, true);
+
+  bool switched = false;
+  for (int i = 0; i < 65; i++) {
+    qlinq_vpn_session_get_stats(cli, &st);
+    if (!stats_has_addr(&st, "127.0.0.2") && stats_has_addr(&st, "127.0.0.5")) {
+      switched = true;
+      break;
+    }
+    struct timespec nap = {.tv_sec = 0, .tv_nsec = 100000000L};
+    nanosleep(&nap, NULL);
+  }
+  qlinq_vpn_test_set_ifaces(NULL, 0, false);
+  qlinq_vpn_session_destroy(cli);
+  qlinq_vpn_session_destroy(srv);
+  assert(switched);
+  printf("ok 10 - multipath scan retires vanished paths and admits handoff\n");
+}
+#endif
+
+static void test_client_replacement_terminal(uint16_t port) {
+  uint8_t key[QLINQ_VPN_KEY_BYTES];
+  assert(qlinq_vpn_genkey(key));
+
+  rx_box_t srv_rx, cli1_rx, cli2_rx;
+  box_init(&srv_rx);
+  box_init(&cli1_rx);
+  box_init(&cli2_rx);
+
+  qlinq_vpn_config_t srv_cfg;
+  qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
+  srv_cfg.port = port;
+  srv_cfg.multipath = false;
+  srv_cfg.configure_os_network = false;
+  srv_cfg.tun_output = on_rx_packet;
+  srv_cfg.tun_output_user_data = &srv_rx;
+
+  char err[256] = {0};
+  qlinq_vpn_session_t *srv =
+      qlinq_vpn_session_start(&srv_cfg, err, sizeof(err));
+  assert(srv != NULL);
+  assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
+
+  state_counter_t cli1_states = {0};
+  pthread_mutex_init(&cli1_states.mu, NULL);
+  pthread_cond_init(&cli1_states.cv, NULL);
+
+  qlinq_vpn_config_t cli1_cfg;
+  qlinq_vpn_config_init(&cli1_cfg, QLINQ_VPN_ROLE_CLIENT);
+  memcpy(cli1_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(cli1_cfg.server_host, sizeof(cli1_cfg.server_host), "127.0.0.1");
+  cli1_cfg.port = port;
+  cli1_cfg.multipath = false;
+  cli1_cfg.configure_os_network = false;
+  cli1_cfg.fwmark = 0;
+  cli1_cfg.tun_output = on_rx_packet;
+  cli1_cfg.tun_output_user_data = &cli1_rx;
+  cli1_cfg.state_cb = on_state_counter;
+  cli1_cfg.state_user_data = &cli1_states;
+
+  qlinq_vpn_session_t *cli1 =
+      qlinq_vpn_session_start(&cli1_cfg, err, sizeof(err));
+  assert(cli1 != NULL);
+  assert(qlinq_vpn_session_wait_connected(cli1, 5000, err, sizeof(err)));
+
+  /* connect replacement client; displaced cli1 must fail terminally */
+  qlinq_vpn_config_t cli2_cfg = cli1_cfg;
+  cli2_cfg.tun_output_user_data = &cli2_rx;
+  cli2_cfg.state_cb = NULL;
+  cli2_cfg.state_user_data = NULL;
+  qlinq_vpn_session_t *cli2 =
+      qlinq_vpn_session_start(&cli2_cfg, err, sizeof(err));
+  assert(cli2 != NULL);
+  assert(qlinq_vpn_session_wait_connected(cli2, 5000, err, sizeof(err)));
+
+  struct timespec dl;
+  clock_gettime(CLOCK_REALTIME, &dl);
+  dl.tv_sec += 3;
+  pthread_mutex_lock(&cli1_states.mu);
+  while (cli1_states.failed_count == 0) {
+    if (pthread_cond_timedwait(&cli1_states.cv, &cli1_states.mu, &dl) != 0)
+      break;
+  }
+  assert(cli1_states.failed_count >= 1);
+  assert(cli1_states.reconnecting_count == 0);
+  assert(strstr(cli1_states.last_detail, "replaced") != NULL);
+  pthread_mutex_unlock(&cli1_states.mu);
+
+  /* wait past initial reconnect backoff to ensure cli1 never steals cli2 */
+  struct timespec settle = {.tv_sec = 0, .tv_nsec = 450000000L};
+  nanosleep(&settle, NULL);
+
+  qlinq_vpn_stats_t st1, st2;
+  qlinq_vpn_session_get_stats(cli1, &st1);
+  qlinq_vpn_session_get_stats(cli2, &st2);
+  assert(!st1.connected && st1.reconnects == 0);
+  assert(st2.connected);
+
+  uint8_t pkt[64];
+  size_t plen = build_ipv4_tcp_syn(pkt, 1460);
+  assert(qlinq_vpn_session_inject_packet(cli2, pkt, plen));
+  assert(box_wait_count(&srv_rx, 1, 3000));
+  assert(qlinq_vpn_session_inject_packet(srv, pkt, plen));
+  assert(box_wait_count(&cli2_rx, 1, 3000));
+
+  qlinq_vpn_session_destroy(cli1);
+  qlinq_vpn_session_destroy(cli2);
+  qlinq_vpn_session_destroy(srv);
+  pthread_cond_destroy(&cli1_states.cv);
+  pthread_mutex_destroy(&cli1_states.mu);
+  box_destroy(&cli2_rx);
+  box_destroy(&cli1_rx);
+  box_destroy(&srv_rx);
+  printf("ok 11 - displaced client terminates without reconnect ping-pong\n");
 }
 
 int main(void) {
@@ -678,5 +1135,11 @@ int main(void) {
   test_iface_loop_filter();
   test_session_validation_and_cleanup();
   test_packet_boundaries();
+  test_delivery_mode_compatibility(29446);
+  test_tun_fd_burst_retention(29447);
+#ifdef __linux__
+  test_multipath_handoff(29448);
+#endif
+  test_client_replacement_terminal(29449);
   return 0;
 }

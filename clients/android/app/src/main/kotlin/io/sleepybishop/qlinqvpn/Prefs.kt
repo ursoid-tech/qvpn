@@ -2,6 +2,8 @@ package io.sleepybishop.qlinqvpn
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.system.Os
+import android.system.OsConstants
 
 object Prefs {
     private const val FILE = "qlinq_vpn"
@@ -91,20 +93,29 @@ object Prefs {
         prefs(context).edit().putStringSet(KEY_WHITELIST, pkgs).apply()
 
     fun dnsRaw(context: Context): String =
-        prefs(context).getString(KEY_DNS, DEFAULT_DNS)?.takeIf { it.isNotBlank() } ?: DEFAULT_DNS
+        prefs(context).getString(KEY_DNS, DEFAULT_DNS) ?: DEFAULT_DNS
 
     fun saveDns(context: Context, raw: String) =
         prefs(context).edit().putString(KEY_DNS, raw.trim()).apply()
 
-    fun dns(context: Context): List<String> =
-        dnsRaw(context).split(',', ';', ' ').map { it.trim() }.filter { isValidIp(it) }.distinct()
+    fun dns(context: Context): List<String>? = parseDnsList(dnsRaw(context))
 
-    private val ipv4 = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""")
+    fun parseDnsList(raw: String): List<String>? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val entries = trimmed.split(',', ';', ' ', '\t', '\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (entries.isEmpty() || entries.any { !isValidIp(it) }) return null
+        return entries.distinct()
+    }
 
-    private fun isValidIp(s: String): Boolean {
-        val m = ipv4.matchEntire(s) ?: return s.contains(':') && s.all {
-            it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':'
-        }
-        return m.groupValues.drop(1).all { it.toInt() in 0..255 }
+    fun isValidIp4(s: String): Boolean =
+        !s.contains('%') && runCatching { Os.inet_pton(OsConstants.AF_INET, s) != null }.getOrDefault(false)
+
+    fun isValidIp(s: String): Boolean {
+        if (s.isEmpty() || s.contains('%')) return false
+        return isValidIp4(s) ||
+            runCatching { Os.inet_pton(OsConstants.AF_INET6, s) != null }.getOrDefault(false)
     }
 }

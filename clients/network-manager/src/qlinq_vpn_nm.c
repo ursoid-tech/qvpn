@@ -399,6 +399,7 @@ static void print_stats_human(const char *bus_owner, const char *json) {
   bool connected = strstr(json, "\"connected\":true") != NULL;
   uint64_t tx_pkts = 0, tx_bytes = 0, rx_pkts = 0, rx_bytes = 0;
   uint64_t fec_rec = 0, fec_dec = 0, fec_lost = 0, rtt = 0, active = 0;
+  uint64_t reconnects = 0;
   (void)json_find_u64(json, "tx_packets", &tx_pkts);
   (void)json_find_u64(json, "tx_bytes", &tx_bytes);
   (void)json_find_u64(json, "rx_packets", &rx_pkts);
@@ -406,6 +407,7 @@ static void print_stats_human(const char *bus_owner, const char *json) {
   (void)json_find_u64(json, "fec_recovered", &fec_rec);
   (void)json_find_u64(json, "fec_decoded", &fec_dec);
   (void)json_find_u64(json, "fec_lost", &fec_lost);
+  (void)json_find_u64(json, "reconnects", &reconnects);
   (void)json_find_u64(json, "rtt_ms", &rtt);
   (void)json_find_u64(json, "active_paths", &active);
 
@@ -414,7 +416,8 @@ static void print_stats_human(const char *bus_owner, const char *json) {
   fmt_human_bytes(rx_bytes, rxb);
 
   printf("Service:      %s (%s)\n", bus_owner,
-         connected ? "CONNECTED" : "STARTING/IDLE");
+         connected ? "CONNECTED"
+                   : (reconnects > 0 ? "RECONNECTING" : "STARTING/IDLE"));
   printf("Active Paths: %llu  |  Min RTT: %llu ms\n",
          (unsigned long long)active, (unsigned long long)rtt);
   printf("Traffic:      TX %s (%llu pkts)  |  RX %s (%llu pkts)\n", txb,
@@ -495,31 +498,150 @@ static void print_stats_human(const char *bus_owner, const char *json) {
   }
 }
 
+static bool resolve_nm_active_connection(GDBusConnection *bus,
+                                         const char *profile,
+                                         bool *nm_present_out,
+                                         char resolved_bus[128]) {
+  *nm_present_out = false;
+  resolved_bus[0] = '\0';
+
+  GVariant *owner = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+      "org.freedesktop.DBus", "GetNameOwner",
+      g_variant_new("(s)", "org.freedesktop.NetworkManager"),
+      G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+  if (!owner)
+    return false;
+  g_variant_unref(owner);
+  *nm_present_out = true;
+
+  GVariant *ac_prop = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager",
+      "org.freedesktop.DBus.Properties", "Get",
+      g_variant_new("(ss)", "org.freedesktop.NetworkManager",
+                    "ActiveConnections"),
+      G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+  if (!ac_prop)
+    return false;
+
+  GVariant *ac_arr = NULL;
+  g_variant_get(ac_prop, "(v)", &ac_arr);
+  g_variant_unref(ac_prop);
+  if (!ac_arr || !g_variant_is_of_type(ac_arr, G_VARIANT_TYPE("ao"))) {
+    if (ac_arr)
+      g_variant_unref(ac_arr);
+    return false;
+  }
+
+  bool found = false;
+  GVariantIter iter;
+  g_variant_iter_init(&iter, ac_arr);
+  const gchar *ac_path = NULL;
+  while (!found && g_variant_iter_loop(&iter, "&o", &ac_path)) {
+    GVariant *props_res = g_dbus_connection_call_sync(
+        bus, "org.freedesktop.NetworkManager", ac_path,
+        "org.freedesktop.DBus.Properties", "GetAll",
+        g_variant_new("(s)",
+                      "org.freedesktop.NetworkManager.Connection.Active"),
+        G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+    if (!props_res)
+      continue;
+    GVariant *props = g_variant_get_child_value(props_res, 0);
+    const gchar *id = NULL;
+    const gchar *uuid = NULL;
+    const gchar *type = NULL;
+    (void)g_variant_lookup(props, "Id", "&s", &id);
+    (void)g_variant_lookup(props, "Uuid", "&s", &uuid);
+    (void)g_variant_lookup(props, "Type", "&s", &type);
+    if (type && strcmp(type, "vpn") == 0 &&
+        ((id && strcmp(id, profile) == 0) ||
+         (uuid && strcmp(uuid, profile) == 0))) {
+      found = true;
+      const char *pfx = "/org/freedesktop/NetworkManager/ActiveConnection/";
+      if (strncmp(ac_path, pfx, strlen(pfx)) == 0 && ac_path[strlen(pfx)]) {
+        snprintf(resolved_bus, 128, "%s.Connection_%s", NM_SERVICE_TYPE,
+                 ac_path + strlen(pfx));
+      }
+    }
+    g_variant_unref(props);
+    g_variant_unref(props_res);
+  }
+  g_variant_unref(ac_arr);
+  return found;
+}
+
+static bool service_matches_profile(GDBusConnection *bus, const char *bus_dest,
+                                    const char *profile,
+                                    const char *resolved_bus) {
+  if (!profile || !*profile)
+    return true;
+  GVariant *id_res = g_dbus_connection_call_sync(
+      bus, bus_dest, "/org/freedesktop/NetworkManager/VPN/Plugin",
+      "io.sleepybishop.QlinqVpn.Stats", "GetIdentity", NULL,
+      G_VARIANT_TYPE("(ss)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+  if (id_res) {
+    const char *id = NULL;
+    const char *uuid = NULL;
+    g_variant_get(id_res, "(&s&s)", &id, &uuid);
+    bool have_meta = (id && *id) || (uuid && *uuid);
+    bool match = (id && *id && strcmp(id, profile) == 0) ||
+                 (uuid && *uuid && strcmp(uuid, profile) == 0);
+    g_variant_unref(id_res);
+    if (have_meta)
+      return match;
+  }
+  return resolved_bus && *resolved_bus && strcmp(bus_dest, resolved_bus) == 0;
+}
+
+static bool fetch_and_print_service_stats(GDBusConnection *bus,
+                                          const char *bus_dest, bool raw_json) {
+  GVariant *res = g_dbus_connection_call_sync(
+      bus, bus_dest, "/org/freedesktop/NetworkManager/VPN/Plugin",
+      "io.sleepybishop.QlinqVpn.Stats", "GetStats", NULL, G_VARIANT_TYPE("(s)"),
+      G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+  if (!res)
+    return false;
+  const char *json = NULL;
+  g_variant_get(res, "(&s)", &json);
+  if (raw_json)
+    printf("%s\n", json);
+  else
+    print_stats_human(bus_dest, json);
+  g_variant_unref(res);
+  return true;
+}
+
 static bool query_dbus_stats(bool session_bus, const char *explicit_bus,
-                             bool raw_json) {
+                             const char *profile, bool raw_json) {
   GDBusConnection *bus = g_bus_get_sync(
       session_bus ? G_BUS_TYPE_SESSION : G_BUS_TYPE_SYSTEM, NULL, NULL);
   if (!bus)
     return false;
 
+  bool nm_present = false;
+  char resolved_bus[128] = {0};
+  if (profile && *profile) {
+    bool active_ok =
+        resolve_nm_active_connection(bus, profile, &nm_present, resolved_bus);
+    if (nm_present && !active_ok) {
+      g_object_unref(bus);
+      return false;
+    }
+  }
+
   bool printed = false;
   if (explicit_bus && *explicit_bus) {
-    GVariant *res = g_dbus_connection_call_sync(
-        bus, explicit_bus, "/org/freedesktop/NetworkManager/VPN/Plugin",
-        "io.sleepybishop.QlinqVpn.Stats", "GetStats", NULL,
-        G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
-    if (res) {
-      const char *json = NULL;
-      g_variant_get(res, "(&s)", &json);
-      if (raw_json)
-        printf("%s\n", json);
-      else
-        print_stats_human(explicit_bus, json);
-      g_variant_unref(res);
-      printed = true;
-    }
+    if (service_matches_profile(bus, explicit_bus, profile, resolved_bus))
+      printed = fetch_and_print_service_stats(bus, explicit_bus, raw_json);
     g_object_unref(bus);
     return printed;
+  }
+
+  if (resolved_bus[0] &&
+      service_matches_profile(bus, resolved_bus, profile, resolved_bus) &&
+      fetch_and_print_service_stats(bus, resolved_bus, raw_json)) {
+    g_object_unref(bus);
+    return true;
   }
 
   GVariant *names_v = g_dbus_connection_call_sync(
@@ -533,19 +655,12 @@ static bool query_dbus_stats(bool session_bus, const char *explicit_bus,
     while (g_variant_iter_loop(iter, "&s", &name)) {
       if (strncmp(name, NM_SERVICE_TYPE, strlen(NM_SERVICE_TYPE)) != 0)
         continue;
-      GVariant *res = g_dbus_connection_call_sync(
-          bus, name, "/org/freedesktop/NetworkManager/VPN/Plugin",
-          "io.sleepybishop.QlinqVpn.Stats", "GetStats", NULL,
-          G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
-      if (res) {
-        const char *json = NULL;
-        g_variant_get(res, "(&s)", &json);
-        if (raw_json)
-          printf("%s\n", json);
-        else
-          print_stats_human(name, json);
-        g_variant_unref(res);
+      if (!service_matches_profile(bus, name, profile, resolved_bus))
+        continue;
+      if (fetch_and_print_service_stats(bus, name, raw_json)) {
         printed = true;
+        if (profile && *profile)
+          break;
       }
     }
     g_variant_iter_free(iter);
@@ -568,9 +683,13 @@ static int cmd_status(int argc, char **argv) {
       session_bus = true;
     else if (strcmp(argv[i], "--bus-name") == 0 && i + 1 < argc)
       bus_name = argv[++i];
-    else if (argv[i][0] != '-' && !profile)
+    else if (argv[i][0] != '-' && !profile) {
+      if (!valid_profile_name(argv[i])) {
+        fprintf(stderr, "qlinq-vpn-nm: invalid profile name '%s'\n", argv[i]);
+        return 1;
+      }
       profile = argv[i];
-    else {
+    } else {
       fprintf(stderr,
               "qlinq-vpn-nm: unknown or incomplete status option '%s'\n",
               argv[i]);
@@ -578,9 +697,13 @@ static int cmd_status(int argc, char **argv) {
     }
   }
 
-  bool got_dbus = query_dbus_stats(session_bus, bus_name, raw_json);
-  if (raw_json || session_bus || bus_name)
+  bool got_dbus = query_dbus_stats(session_bus, bus_name, profile, raw_json);
+  if (raw_json || session_bus || bus_name) {
+    if (!got_dbus && profile)
+      fprintf(stderr, "qlinq-vpn-nm: no active VPN session for '%s'\n",
+              profile);
     return got_dbus ? 0 : 1;
+  }
 
   if (got_dbus)
     printf("\n");

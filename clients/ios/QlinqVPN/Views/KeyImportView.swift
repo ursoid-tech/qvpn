@@ -48,7 +48,7 @@ struct KeyImportView: View {
                                 .font(.system(.body, design: .monospaced))
                             Spacer()
                             Button {
-                                UIPasteboard.general.string = keyInput.isEmpty ? fingerprint : keyInput
+                                UIPasteboard.general.string = fingerprint
                             } label: {
                                 Image(systemName: "doc.on.doc")
                             }
@@ -146,6 +146,10 @@ struct KeyImportView: View {
     }
 
     private func commitKey(_ key: [UInt8]) {
+        guard key.contains(where: { $0 != 0 }) else {
+            errorMessage = "VPN key must not be all zeros"
+            return
+        }
         stagedKey = key
         fingerprint = KeyStorage.fingerprint(of: key)
         errorMessage = nil

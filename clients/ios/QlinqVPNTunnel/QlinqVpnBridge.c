@@ -6,6 +6,7 @@
 #include "qlinq_vpn.h"
 
 #include <openssl/crypto.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,23 +15,39 @@
 struct qlinq_vpn_ios_handle {
   qlinq_vpn_session_t *session;
   qlinq_vpn_ios_packet_cb pkt_cb;
-  void *pkt_ctx;
+  qlinq_vpn_ios_state_cb state_cb;
+  void *cb_ctx;
+  atomic_bool stopping;
+  atomic_int last_state;
 };
 
 static void bridge_tun_output(const uint8_t *packet, size_t len,
                               void *user_data) {
   qlinq_vpn_ios_handle_t *h = user_data;
-  if (!h || !h->pkt_cb || !packet || len < 20)
+  if (!h || atomic_load_explicit(&h->stopping, memory_order_relaxed) ||
+      !h->pkt_cb || !packet || len < 20)
     return;
   int ver = qlinq_vpn_ip_packet_version(packet, len);
   int af = (ver == 6) ? AF_INET6 : AF_INET;
-  h->pkt_cb(packet, len, af, h->pkt_ctx);
+  h->pkt_cb(packet, len, af, h->cb_ctx);
 }
 
-qlinq_vpn_ios_handle_t *qlinq_vpn_ios_start(
-    const char *server_host, uint16_t port, const uint8_t *key32,
-    const char *mode_name, bool multipath, uint16_t mtu, const char *temp_dir,
-    qlinq_vpn_ios_packet_cb cb, void *cb_ctx, char *err_buf, size_t err_cap) {
+static void bridge_on_state(qlinq_vpn_state_t state, const char *detail,
+                            void *user_data) {
+  qlinq_vpn_ios_handle_t *h = user_data;
+  if (!h)
+    return;
+  atomic_store_explicit(&h->last_state, (int)state, memory_order_relaxed);
+  if (!atomic_load_explicit(&h->stopping, memory_order_relaxed) && h->state_cb)
+    h->state_cb((int)state, detail ? detail : "", h->cb_ctx);
+}
+
+qlinq_vpn_ios_handle_t *
+qlinq_vpn_ios_start(const char *server_host, uint16_t port,
+                    const uint8_t *key32, const char *mode_name, bool multipath,
+                    uint16_t mtu, const char *temp_dir,
+                    qlinq_vpn_ios_packet_cb cb, qlinq_vpn_ios_state_cb state_cb,
+                    void *cb_ctx, char *err_buf, size_t err_cap) {
   if (!server_host || !*server_host || strlen(server_host) >= 256 || !key32 ||
       port == 0) {
     if (err_buf && err_cap)
@@ -44,7 +61,10 @@ qlinq_vpn_ios_handle_t *qlinq_vpn_ios_start(
   if (!h)
     return NULL;
   h->pkt_cb = cb;
-  h->pkt_ctx = cb_ctx;
+  h->state_cb = state_cb;
+  h->cb_ctx = cb_ctx;
+  atomic_init(&h->stopping, false);
+  atomic_init(&h->last_state, (int)QLINQ_VPN_STATE_STARTING);
 
   qlinq_vpn_config_t cfg;
   qlinq_vpn_config_init(&cfg, QLINQ_VPN_ROLE_CLIENT);
@@ -61,6 +81,8 @@ qlinq_vpn_ios_handle_t *qlinq_vpn_ios_start(
   cfg.fwmark = 0;
   cfg.tun_output = bridge_tun_output;
   cfg.tun_output_user_data = h;
+  cfg.state_cb = bridge_on_state;
+  cfg.state_user_data = h;
 
   h->session = qlinq_vpn_session_start(&cfg, err_buf, err_cap);
   OPENSSL_cleanse(&cfg, sizeof(cfg));
@@ -109,9 +131,16 @@ size_t qlinq_vpn_ios_stats_json(qlinq_vpn_ios_handle_t *h, char *buf,
   return qlinq_vpn_format_stats_json(&st, buf, cap);
 }
 
+int qlinq_vpn_ios_get_state(qlinq_vpn_ios_handle_t *h) {
+  if (!h)
+    return (int)QLINQ_VPN_STATE_STOPPED;
+  return atomic_load_explicit(&h->last_state, memory_order_relaxed);
+}
+
 void qlinq_vpn_ios_stop(qlinq_vpn_ios_handle_t *h) {
   if (!h)
     return;
+  atomic_store_explicit(&h->stopping, true, memory_order_relaxed);
   if (h->session) {
     qlinq_vpn_session_destroy(h->session);
     h->session = NULL;

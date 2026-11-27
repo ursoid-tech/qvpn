@@ -29,6 +29,11 @@ static void set_err(char *buf, size_t cap, const char *msg) {
   }
 }
 
+static bool key_is_zero(const uint8_t key[QLINQ_VPN_KEY_BYTES]) {
+  static const uint8_t zero[QLINQ_VPN_KEY_BYTES] = {0};
+  return CRYPTO_memcmp(key, zero, QLINQ_VPN_KEY_BYTES) == 0;
+}
+
 bool qlinq_vpn_genkey(uint8_t key[QLINQ_VPN_KEY_BYTES]) {
   if (!key)
     return false;
@@ -127,6 +132,10 @@ bool qlinq_vpn_parse_key_text(const char *text,
         key_out[i] = (uint8_t)((hex_nibble(clean[i * 2]) << 4) |
                                hex_nibble(clean[i * 2 + 1]));
       }
+      if (key_is_zero(key_out)) {
+        OPENSSL_cleanse(key_out, QLINQ_VPN_KEY_BYTES);
+        return false;
+      }
       return true;
     }
   }
@@ -149,7 +158,7 @@ bool qlinq_vpn_parse_key_text(const char *text,
     dec_len--;
   if (clean[n - 2] == '=')
     dec_len--;
-  bool ok = (dec_len == (int)QLINQ_VPN_KEY_BYTES);
+  bool ok = (dec_len == (int)QLINQ_VPN_KEY_BYTES) && !key_is_zero(decoded);
   if (ok)
     memcpy(key_out, decoded, QLINQ_VPN_KEY_BYTES);
   OPENSSL_cleanse(decoded, sizeof(decoded));
@@ -189,6 +198,10 @@ bool qlinq_vpn_load_key(const char *file_or_text,
       return false;
     }
     if (n == QLINQ_VPN_KEY_BYTES) {
+      if (key_is_zero(buf)) {
+        OPENSSL_cleanse(buf, sizeof(buf));
+        return false;
+      }
       memcpy(key_out, buf, QLINQ_VPN_KEY_BYTES);
       OPENSSL_cleanse(buf, sizeof(buf));
       return true;
@@ -428,9 +441,9 @@ bool qlinq_vpn_credentials_create(const uint8_t master_key[QLINQ_VPN_KEY_BYTES],
                                   const char *peer_ip_hint,
                                   qlinq_vpn_credentials_t *out, char *err_buf,
                                   size_t err_cap) {
-  if (!master_key || !out ||
+  if (!master_key || !out || key_is_zero(master_key) ||
       (role != QLINQ_VPN_ROLE_CLIENT && role != QLINQ_VPN_ROLE_SERVER)) {
-    set_err(err_buf, err_cap, "invalid credential parameters");
+    set_err(err_buf, err_cap, "invalid or unprovisioned VPN key");
     return false;
   }
   memset(out, 0, sizeof(*out));

@@ -238,8 +238,36 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
                 "{'vpn': " + key_setting + "}"], env=env, text=True)
             assert "('vpn',)" in need_out, "service must not read profile-supplied key paths"
 
+        # subscribe to Ip4Config / Ip6Config signals when Gio is available
+        ip4_signals = []
+        ip6_signals = []
+        gio_conn = None
+        try:
+            from gi.repository import Gio, GLib
+            gio_conn = Gio.DBusConnection.new_for_address_sync(
+                bus_addr,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+                Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None, None)
+            gio_conn.signal_subscribe(
+                bus_name, "org.freedesktop.NetworkManager.VPN.Plugin",
+                "Ip4Config", "/org/freedesktop/NetworkManager/VPN/Plugin",
+                None, Gio.DBusSignalFlags.NONE,
+                lambda c, s, o, i, sig, params: ip4_signals.append(params.unpack()[0]))
+            gio_conn.signal_subscribe(
+                bus_name, "org.freedesktop.NetworkManager.VPN.Plugin",
+                "Ip6Config", "/org/freedesktop/NetworkManager/VPN/Plugin",
+                None, Gio.DBusSignalFlags.NONE,
+                lambda c, s, o, i, sig, params: ip6_signals.append(params.unpack()[0]))
+        except ImportError:
+            GLib = None
+
         conn_variant = (
-            "{'vpn': {'data': <{'remote': '127.0.0.1', 'port': '" + str(port) + "', "
+            "{'connection': {'id': <'office'>, "
+            "'uuid': <'11111111-2222-3333-4444-555555555555'>}, "
+            "'ipv4': {'never-default': <true>}, "
+            "'ipv6': {'never-default': <false>}, "
+            "'vpn': {'data': <{'remote': '127.0.0.1', 'port': '" + str(port) + "', "
             "'mode': 'fixedrate', 'multipath': 'no', 'mtu': '1380', "
             "'local-ip': '192.168.192.1', 'remote-ip': '192.168.192.254'}>, "
             "'secrets': <{'key': '" + key_b64 + "'}>}}"
@@ -258,6 +286,9 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
 
         started = False
         for _ in range(80):
+            if GLib is not None:
+                while GLib.MainContext.default().iteration(False):
+                    pass
             prop = subprocess.check_output(
                 [
                     "gdbus", "call", "--session",
@@ -281,6 +312,16 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
             raise AssertionError("NM VPN plugin did not transition to STARTED (4)\n"
                                  + server_log + "\n" + service_log)
 
+        if gio_conn is not None:
+            for _ in range(10):
+                while GLib.MainContext.default().iteration(False):
+                    pass
+                time.sleep(0.01)
+            assert ip4_signals and ip6_signals, "expected Ip4Config and Ip6Config signals"
+            assert ip4_signals[-1]["never-default"] is True, ip4_signals[-1]
+            assert ip6_signals[-1]["never-default"] is False, ip6_signals[-1]
+            print("ok - mixed split-IPv4 / full-IPv6 never-default policies preserved")
+
         # rejected replacement must preserve active connection
         invalid_variant = conn_variant.replace("'port': '" + str(port) + "'",
                                                "'port': '4433x'")
@@ -291,9 +332,9 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
             invalid_variant], env=env, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL) != 0
 
-        # query stats via qlinq-vpn-nm status (--json and table)
+        # query stats via qlinq-vpn-nm status (--json, named profile, and absent profile)
         stats_json = subprocess.check_output(
-            [QLINQ_VPN_NM_BIN, "status", "--session-bus", "--bus-name", bus_name, "--json"],
+            [QLINQ_VPN_NM_BIN, "status", "--session-bus", "--json", "office"],
             env=env,
             text=True,
         )
@@ -301,12 +342,73 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
         assert '"interface":"lo"' in stats_json, f"expected lo path in {stats_json}"
         assert '"state":"active"' in stats_json, f"expected active path in {stats_json}"
 
+        absent_res = subprocess.run(
+            [QLINQ_VPN_NM_BIN, "status", "--session-bus", "--json", "other-vpn"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert absent_res.returncode != 0 and absent_res.stdout == "", (
+            f"status --json other-vpn must fail without leaking office stats: {absent_res}"
+        )
+
         stats_human = subprocess.check_output(
             [QLINQ_VPN_NM_BIN, "status", "--session-bus", "--bus-name", bus_name],
             env=env,
             text=True,
         )
         assert "Per-Path Breakdown:" in stats_human and "lo" in stats_human, stats_human
+
+        # simulate server outage and verify transition to STARTING (3) then recovery to STARTED (4)
+        srv_proc.terminate()
+        srv_proc.wait(timeout=3)
+        srv_proc = None
+
+        reconnecting_observed = False
+        for _ in range(80):
+            prop = subprocess.check_output(
+                [
+                    "gdbus", "call", "--session",
+                    "--dest", bus_name,
+                    "--object-path", "/org/freedesktop/NetworkManager/VPN/Plugin",
+                    "--method", "org.freedesktop.DBus.Properties.Get",
+                    "org.freedesktop.NetworkManager.VPN.Plugin", "State",
+                ],
+                env=env,
+                text=True,
+            )
+            if "uint32 3" in prop or "<3>" in prop:
+                reconnecting_observed = True
+                break
+            time.sleep(0.05)
+        assert reconnecting_observed, "plugin did not transition to STARTING (3) during outage"
+
+        srv_proc = subprocess.Popen(
+            [NM_TEST_SERVER_BIN, key_path, str(port)],
+            stdout=srv_log,
+            stderr=srv_log,
+            env=env,
+        )
+        recovered = False
+        for _ in range(100):
+            prop = subprocess.check_output(
+                [
+                    "gdbus", "call", "--session",
+                    "--dest", bus_name,
+                    "--object-path", "/org/freedesktop/NetworkManager/VPN/Plugin",
+                    "--method", "org.freedesktop.DBus.Properties.Get",
+                    "org.freedesktop.NetworkManager.VPN.Plugin", "State",
+                ],
+                env=env,
+                text=True,
+            )
+            if "uint32 4" in prop or "<4>" in prop:
+                recovered = True
+                break
+            time.sleep(0.05)
+        assert recovered, "plugin did not recover to STARTED (4) after server restart"
+        if gio_conn is not None:
+            gio_conn.close_sync(None)
 
         subprocess.check_call(
             [

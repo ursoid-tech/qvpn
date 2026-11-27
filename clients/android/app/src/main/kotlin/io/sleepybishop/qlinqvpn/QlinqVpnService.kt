@@ -56,14 +56,16 @@ class QlinqVpnService : VpnService() {
 
         fun decodeKey(input: String): ByteArray? {
             val trimmed = input.trim()
-            if (trimmed.length == 64 && trimmed.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
-                return ByteArray(32) { idx ->
+            val decoded = if (trimmed.length == 64 && trimmed.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }) {
+                ByteArray(32) { idx ->
                     trimmed.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
                 }
+            } else {
+                runCatching {
+                    Base64.decode(trimmed, Base64.DEFAULT)
+                }.getOrNull()?.takeIf { it.size == 32 }
             }
-            return runCatching {
-                Base64.decode(trimmed, Base64.DEFAULT)
-            }.getOrNull()?.takeIf { it.size == 32 }
+            return decoded?.takeIf { bytes -> bytes.any { it.toInt() != 0 } }
         }
 
         private fun deriveIpv6(ipv4: String): String {
@@ -90,16 +92,17 @@ class QlinqVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        return when (intent?.action) {
             ACTION_STOP -> {
                 shutdown()
-                return START_NOT_STICKY
+                START_NOT_STICKY
             }
-            ACTION_START -> {
+            // handle explicit app start, system Always-On VPN launch, and sticky restarts
+            ACTION_START, SERVICE_INTERFACE, null -> {
                 startForegroundCompat()
                 if (running) {
                     broadcastState(true, "connected")
-                    return START_NOT_STICKY
+                    return START_STICKY
                 }
                 stopRequested = false
                 running = true
@@ -111,9 +114,10 @@ class QlinqVpnService : VpnService() {
                         fail("VPN configuration failed: ${e.message}")
                     }
                 }
+                START_STICKY
             }
+            else -> START_NOT_STICKY
         }
-        return START_NOT_STICKY
     }
 
     @Synchronized
@@ -161,6 +165,15 @@ class QlinqVpnService : VpnService() {
             fail("Invalid key: expected 32-byte base64 or hex key")
             return
         }
+        if (!Prefs.isValidIp4(localIp)) {
+            fail("Invalid local tunnel IPv4 address")
+            return
+        }
+        val dnsServers = Prefs.dns(this)
+        if (dnsServers == null) {
+            fail("Invalid DNS server list: enter valid IPv4 or IPv6 addresses")
+            return
+        }
         if (routeMode == Prefs.ROUTE_WHITELIST && whitelist.isEmpty()) {
             fail("Whitelist is empty: select at least one app")
             return
@@ -176,7 +189,6 @@ class QlinqVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addRoute("::", 0)
 
-        val dnsServers = Prefs.dns(this).ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
         for (dns in dnsServers) {
             builder.addDnsServer(dns)
         }

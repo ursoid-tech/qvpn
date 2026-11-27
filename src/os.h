@@ -45,4 +45,14 @@ void qlinq_vpn_os_teardown_network(const qlinq_vpn_config_t *cfg,
                                    const char *resolved_server_ip,
                                    qlinq_vpn_os_network_state_t *state);
 
+/* synthetic multipath interface list hook for deterministic unit tests */
+typedef struct {
+  struct sockaddr_storage addr;
+  uint32_t ifindex;
+  char ifname[IFNAMSIZ];
+} qlinq_vpn_test_iface_t;
+
+void qlinq_vpn_test_set_ifaces(const qlinq_vpn_test_iface_t *ifaces,
+                               size_t count, bool enabled);
+
 #endif /* QLINQ_VPN_OS_H */

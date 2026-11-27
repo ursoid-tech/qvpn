@@ -58,6 +58,10 @@ struct ProfileListView: View {
                         .buttonStyle(.borderedProminent)
                         .padding(.top, 8)
                     Spacer()
+                    if isTunnelActive {
+                        connectionBar
+                            .padding()
+                    }
                 } else {
                     List {
                         ForEach(profileStore.profiles) { profile in
@@ -82,7 +86,7 @@ struct ProfileListView: View {
                             }
                             .swipeActions {
                                 Button(role: .destructive) {
-                                    profileStore.delete(profile)
+                                    profileStore.delete(profile, stopping: vpnManager)
                                 } label: {
                                     Label("Delete", systemImage: "trash")
                                 }
@@ -134,7 +138,9 @@ struct ProfileListView: View {
                 }
             }
             .task(id: vpnManager.status) {
-                while vpnManager.status == .connected, !Task.isCancelled {
+                while vpnManager.status == .connected || vpnManager.status == .reasserting,
+                      !Task.isCancelled
+                {
                     await vpnManager.refreshStats()
                     try? await Task.sleep(nanoseconds: 750_000_000)
                 }

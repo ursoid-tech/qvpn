@@ -13,12 +13,18 @@ typedef struct qlinq_vpn_ios_handle qlinq_vpn_ios_handle_t;
 
 typedef void (*qlinq_vpn_ios_packet_cb)(const uint8_t *bytes, size_t len,
                                         int af_family, void *ctx);
+typedef void (*qlinq_vpn_ios_state_cb)(int state, const char *detail,
+                                       void *ctx);
 
 /* start native qlinq-vpn client session for iOS packet tunnel */
-qlinq_vpn_ios_handle_t *qlinq_vpn_ios_start(
-    const char *server_host, uint16_t port, const uint8_t *key32,
-    const char *mode_name, bool multipath, uint16_t mtu, const char *temp_dir,
-    qlinq_vpn_ios_packet_cb cb, void *cb_ctx, char *err_buf, size_t err_cap);
+qlinq_vpn_ios_handle_t *
+qlinq_vpn_ios_start(const char *server_host, uint16_t port,
+                    const uint8_t *key32, const char *mode_name, bool multipath,
+                    uint16_t mtu, const char *temp_dir,
+                    qlinq_vpn_ios_packet_cb cb, qlinq_vpn_ios_state_cb state_cb,
+                    void *cb_ctx, char *err_buf, size_t err_cap);
+
+int qlinq_vpn_ios_get_state(qlinq_vpn_ios_handle_t *h);
 
 bool qlinq_vpn_ios_wait_ready(qlinq_vpn_ios_handle_t *h, uint32_t timeout_ms,
                               char *resolved_ip_out, size_t ip_cap,
