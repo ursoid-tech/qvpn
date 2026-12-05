@@ -63,6 +63,10 @@ struct KeyImportView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Color("Surface"))
+            .toolbarBackground(Color("Surface"), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .navigationTitle("VPN Key")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

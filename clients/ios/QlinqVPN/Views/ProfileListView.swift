@@ -48,7 +48,7 @@ struct ProfileListView: View {
             VStack(spacing: 0) {
                 BrandHeader(profileCount: profileStore.profiles.count)
                     .padding(.horizontal)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 12)
 
                 if profileStore.profiles.isEmpty {
                     Spacer()
@@ -78,6 +78,7 @@ struct ProfileListView: View {
                                         .foregroundStyle(Color("AccentColor"))
                                 }
                             }
+                            .listRowBackground(Color("SurfaceElevated"))
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 if !isTunnelActive {
@@ -99,12 +100,16 @@ struct ProfileListView: View {
                         }
                     }
                     .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
                     .safeAreaInset(edge: .bottom) {
                         connectionBar
                             .padding()
                     }
                 }
             }
+            .background(Color("Surface"))
+            .toolbarBackground(Color("Surface"), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
@@ -196,14 +201,16 @@ struct ProfileListView: View {
             } label: {
                 Text(isTunnelActive ? "Disconnect" : "Connect")
                     .font(.headline)
+                    .foregroundStyle(Color("OnPrimaryAction"))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
             }
             .buttonStyle(.borderedProminent)
+            .tint(Color("PrimaryAction"))
             .disabled(!readiness.isReady && !isTunnelActive)
         }
         .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color("SurfaceElevated"), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var statusLabel: String {
