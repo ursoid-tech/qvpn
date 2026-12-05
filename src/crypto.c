@@ -1,10 +1,11 @@
 #include "crypto.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/buffer.h>
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/ec.h>
@@ -322,16 +323,15 @@ cleanup:
   return pkey;
 }
 
-static bool extract_spki(EVP_PKEY *pkey, uint8_t out[QLINQ_VPN_PUBKEY_SPKI_MAX],
-                         size_t *out_len) {
+static bool compute_spki_sha256(EVP_PKEY *pkey,
+                                uint8_t out[QLINQ_VPN_SPKI_SHA256_BYTES]) {
   unsigned char *der = NULL;
   int len = i2d_PUBKEY(pkey, &der);
-  if (len <= 0 || (size_t)len > QLINQ_VPN_PUBKEY_SPKI_MAX) {
+  if (len <= 0) {
     OPENSSL_free(der);
     return false;
   }
-  memcpy(out, der, (size_t)len);
-  *out_len = (size_t)len;
+  SHA256(der, (size_t)len, out);
   OPENSSL_free(der);
   return true;
 }
@@ -410,35 +410,68 @@ fail:
   return NULL;
 }
 
-static bool write_pem_cert(const char *path, X509 *cert) {
-  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (fd < 0)
-    return false;
-  FILE *fp = fdopen(fd, "w");
-  if (!fp) {
-    close(fd);
+static bool bio_take_pem(BIO *bio, bool sensitive, uint8_t **out,
+                         size_t *out_len) {
+  BUF_MEM *bm = NULL;
+  BIO_get_mem_ptr(bio, &bm);
+  if (!bm || !bm->data || bm->length == 0) {
+    BIO_free(bio);
     return false;
   }
-  bool ok = PEM_write_X509(fp, cert) == 1;
-  return fclose(fp) == 0 && ok;
+  uint8_t *copy = malloc(bm->length);
+  if (!copy) {
+    if (sensitive)
+      OPENSSL_cleanse(bm->data, bm->length);
+    BIO_free(bio);
+    return false;
+  }
+  memcpy(copy, bm->data, bm->length);
+  *out = copy;
+  *out_len = bm->length;
+  if (sensitive)
+    OPENSSL_cleanse(bm->data, bm->length);
+  BIO_free(bio);
+  return true;
 }
 
-static bool write_pem_key(const char *path, EVP_PKEY *key) {
-  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (fd < 0)
+static bool x509_to_pem(X509 *cert, uint8_t **out, size_t *out_len) {
+  BIO *bio = BIO_new(BIO_s_mem());
+  if (!bio)
     return false;
-  FILE *fp = fdopen(fd, "w");
-  if (!fp) {
-    close(fd);
+  if (PEM_write_bio_X509(bio, cert) != 1) {
+    BIO_free(bio);
     return false;
   }
-  bool ok = PEM_write_PrivateKey(fp, key, NULL, NULL, 0, NULL, NULL) == 1;
-  return fclose(fp) == 0 && ok;
+  return bio_take_pem(bio, false, out, out_len);
+}
+
+static bool pkey_to_pem(EVP_PKEY *key, uint8_t **out, size_t *out_len) {
+  BIO *bio = BIO_new(BIO_s_mem());
+  if (!bio)
+    return false;
+  if (PEM_write_bio_PrivateKey(bio, key, NULL, NULL, 0, NULL, NULL) != 1) {
+    BUF_MEM *bm = NULL;
+    BIO_get_mem_ptr(bio, &bm);
+    if (bm && bm->data && bm->length > 0)
+      OPENSSL_cleanse(bm->data, bm->length);
+    BIO_free(bio);
+    return false;
+  }
+  return bio_take_pem(bio, true, out, out_len);
+}
+
+static void free_pem_buf(uint8_t **buf, size_t *len) {
+  if (*buf) {
+    if (*len > 0)
+      OPENSSL_cleanse(*buf, *len);
+    free(*buf);
+    *buf = NULL;
+  }
+  *len = 0;
 }
 
 bool qlinq_vpn_credentials_create(const uint8_t master_key[QLINQ_VPN_KEY_BYTES],
                                   qlinq_vpn_role_t role,
-                                  const char *peer_ip_hint,
                                   qlinq_vpn_credentials_t *out, char *err_buf,
                                   size_t err_cap) {
   if (!master_key || !out || key_is_zero(master_key) ||
@@ -476,10 +509,9 @@ bool qlinq_vpn_credentials_create(const uint8_t master_key[QLINQ_VPN_KEY_BYTES],
     goto cleanup;
   }
 
-  if (!extract_spki(ca_key, out->ca_spki, &out->ca_spki_len) ||
-      !extract_spki(role == QLINQ_VPN_ROLE_SERVER ? cli_key : srv_key,
-                    out->expected_peer_spki, &out->expected_peer_spki_len)) {
-    set_err(err_buf, err_cap, "failed to serialize expected public keys");
+  if (!compute_spki_sha256(role == QLINQ_VPN_ROLE_SERVER ? cli_key : srv_key,
+                           out->expected_peer_spki_sha256)) {
+    set_err(err_buf, err_cap, "failed to hash expected peer public key");
     goto cleanup;
   }
 
@@ -490,70 +522,25 @@ bool qlinq_vpn_credentials_create(const uint8_t master_key[QLINQ_VPN_KEY_BYTES],
     goto cleanup;
   }
 
-  char san[512];
   if (role == QLINQ_VPN_ROLE_SERVER) {
-    snprintf(san, sizeof(san),
-             "DNS:qlinq-vpn.internal,IP:127.0.0.1,IP:::1,IP:10.0.2.2");
-    if (peer_ip_hint && *peer_ip_hint && strcmp(peer_ip_hint, "auto") != 0 &&
-        strcmp(peer_ip_hint, "0.0.0.0") != 0 &&
-        strcmp(peer_ip_hint, "::") != 0) {
-      struct in_addr v4;
-      struct in6_addr v6;
-      size_t cur = strlen(san);
-      if (inet_pton(AF_INET, peer_ip_hint, &v4) == 1 ||
-          inet_pton(AF_INET6, peer_ip_hint, &v6) == 1) {
-        snprintf(san + cur, sizeof(san) - cur, ",IP:%s", peer_ip_hint);
-      } else {
-        snprintf(san + cur, sizeof(san) - cur, ",DNS:%s", peer_ip_hint);
-      }
-    }
-    own_cert = build_x509(srv_key, "qlinq-vpn-server", ca_cert, ca_key,
-                          serials + 16, false, true, san);
+    own_cert =
+        build_x509(srv_key, "qlinq-vpn-server", ca_cert, ca_key, serials + 16,
+                   false, true, "DNS:" QLINQ_VPN_TLS_SERVER_NAME);
   } else {
-    snprintf(san, sizeof(san), "DNS:qlinq-vpn-client.internal");
-    own_cert = build_x509(cli_key, "qlinq-vpn-client", ca_cert, ca_key,
-                          serials + 32, false, false, san);
+    own_cert =
+        build_x509(cli_key, "qlinq-vpn-client", ca_cert, ca_key, serials + 32,
+                   false, false, "DNS:qlinq-vpn-client.internal");
   }
   if (!own_cert) {
     set_err(err_buf, err_cap, "failed to construct leaf certificate");
     goto cleanup;
   }
 
-  const char *tmp_base = getenv("TMPDIR");
-  if (!tmp_base || !*tmp_base)
-    tmp_base = "/tmp";
-  int dir_len = snprintf(out->dir, sizeof(out->dir), "%s/qlinq-vpn-cred-XXXXXX",
-                         tmp_base);
-  if (dir_len < 0 || (size_t)dir_len >= sizeof(out->dir)) {
-    out->dir[0] = '\0';
-    set_err(err_buf, err_cap, "temporary directory path too long");
-    goto cleanup;
-  }
-  if (!mkdtemp(out->dir)) {
-    set_err(err_buf, err_cap, "failed to create secure temporary directory");
-    out->dir[0] = '\0';
-    goto cleanup;
-  }
-  (void)chmod(out->dir, 0700);
-
-  int n1 = snprintf(out->ca_cert_path, sizeof(out->ca_cert_path), "%s/ca.crt",
-                    out->dir);
-  int n2 =
-      snprintf(out->cert_path, sizeof(out->cert_path), "%s/leaf.crt", out->dir);
-  int n3 =
-      snprintf(out->key_path, sizeof(out->key_path), "%s/leaf.key", out->dir);
-  if (n1 <= 0 || (size_t)n1 >= sizeof(out->ca_cert_path) || n2 <= 0 ||
-      (size_t)n2 >= sizeof(out->cert_path) || n3 <= 0 ||
-      (size_t)n3 >= sizeof(out->key_path)) {
-    set_err(err_buf, err_cap, "temporary directory path too long");
-    goto cleanup;
-  }
-
-  if (!write_pem_cert(out->ca_cert_path, ca_cert) ||
-      !write_pem_cert(out->cert_path, own_cert) ||
-      !write_pem_key(out->key_path,
-                     role == QLINQ_VPN_ROLE_SERVER ? srv_key : cli_key)) {
-    set_err(err_buf, err_cap, "failed to write temporary TLS credentials");
+  if (!x509_to_pem(ca_cert, &out->ca_cert_pem, &out->ca_cert_pem_len) ||
+      !x509_to_pem(own_cert, &out->cert_pem, &out->cert_pem_len) ||
+      !pkey_to_pem(role == QLINQ_VPN_ROLE_SERVER ? srv_key : cli_key,
+                   &out->key_pem, &out->key_pem_len)) {
+    set_err(err_buf, err_cap, "failed to encode in-memory TLS credentials");
     goto cleanup;
   }
 
@@ -572,67 +559,17 @@ cleanup:
   return ok;
 }
 
-void qlinq_vpn_credentials_unlink_files(qlinq_vpn_credentials_t *creds) {
+void qlinq_vpn_credentials_clear_pem(qlinq_vpn_credentials_t *creds) {
   if (!creds)
     return;
-  if (creds->key_path[0]) {
-    (void)unlink(creds->key_path);
-    creds->key_path[0] = '\0';
-  }
-  if (creds->cert_path[0]) {
-    (void)unlink(creds->cert_path);
-    creds->cert_path[0] = '\0';
-  }
-  if (creds->ca_cert_path[0]) {
-    (void)unlink(creds->ca_cert_path);
-    creds->ca_cert_path[0] = '\0';
-  }
-  if (creds->dir[0]) {
-    (void)rmdir(creds->dir);
-    creds->dir[0] = '\0';
-  }
+  free_pem_buf(&creds->key_pem, &creds->key_pem_len);
+  free_pem_buf(&creds->cert_pem, &creds->cert_pem_len);
+  free_pem_buf(&creds->ca_cert_pem, &creds->ca_cert_pem_len);
 }
 
 void qlinq_vpn_credentials_destroy(qlinq_vpn_credentials_t *creds) {
   if (!creds)
     return;
-  qlinq_vpn_credentials_unlink_files(creds);
+  qlinq_vpn_credentials_clear_pem(creds);
   OPENSSL_cleanse(creds, sizeof(*creds));
-}
-
-bool qlinq_vpn_credentials_verify_peer_der(const qlinq_vpn_credentials_t *creds,
-                                           const uint8_t *der, size_t der_len) {
-  if (!creds || !der || der_len == 0 || der_len > LONG_MAX ||
-      creds->expected_peer_spki_len == 0 ||
-      creds->expected_peer_spki_len > sizeof(creds->expected_peer_spki) ||
-      creds->ca_spki_len == 0 || creds->ca_spki_len > sizeof(creds->ca_spki))
-    return false;
-
-  const unsigned char *p = der;
-  X509 *cert = d2i_X509(NULL, &p, (long)der_len);
-  if (!cert || p != der + der_len) {
-    X509_free(cert);
-    ERR_clear_error();
-    return false;
-  }
-
-  const unsigned char *ca_p = creds->ca_spki;
-  EVP_PKEY *ca_pub = d2i_PUBKEY(NULL, &ca_p, (long)creds->ca_spki_len);
-  EVP_PKEY *leaf_pub = X509_get_pubkey(cert);
-  uint8_t leaf_spki[QLINQ_VPN_PUBKEY_SPKI_MAX];
-  size_t leaf_spki_len = 0;
-
-  bool valid_sig = ca_pub && X509_verify(cert, ca_pub) == 1;
-  bool valid_time = X509_cmp_current_time(X509_get0_notBefore(cert)) < 0 &&
-                    X509_cmp_current_time(X509_get0_notAfter(cert)) > 0;
-  bool valid_pin =
-      leaf_pub && extract_spki(leaf_pub, leaf_spki, &leaf_spki_len) &&
-      leaf_spki_len == creds->expected_peer_spki_len &&
-      CRYPTO_memcmp(leaf_spki, creds->expected_peer_spki, leaf_spki_len) == 0;
-
-  EVP_PKEY_free(leaf_pub);
-  EVP_PKEY_free(ca_pub);
-  X509_free(cert);
-  ERR_clear_error();
-  return valid_sig && valid_time && valid_pin;
 }

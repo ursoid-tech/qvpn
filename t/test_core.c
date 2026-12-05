@@ -307,41 +307,66 @@ static void test_keys_and_deterministic_mtls(void) {
   assert(qlinq_vpn_key_fingerprint(parsed, fp2));
   assert(strcmp(fp1, fp2) == 0);
 
-  /* verify deterministic mTLS cert derivation & SPKI pinning */
+  /* verify deterministic in-memory mTLS PEM derivation & SPKI SHA-256 pin */
   qlinq_vpn_credentials_t srv_c, cli_c, bad_c;
   char err[128] = {0};
-  assert(qlinq_vpn_credentials_create(k1, QLINQ_VPN_ROLE_SERVER, "127.0.0.1",
-                                      &srv_c, err, sizeof(err)));
-  assert(qlinq_vpn_credentials_create(k1, QLINQ_VPN_ROLE_CLIENT, "127.0.0.1",
-                                      &cli_c, err, sizeof(err)));
+  assert(qlinq_vpn_credentials_create(k1, QLINQ_VPN_ROLE_SERVER, &srv_c, err,
+                                      sizeof(err)));
+  assert(qlinq_vpn_credentials_create(k1, QLINQ_VPN_ROLE_CLIENT, &cli_c, err,
+                                      sizeof(err)));
   assert(memcmp(srv_c.auth_token, cli_c.auth_token,
                 QLINQ_VPN_AUTH_TOKEN_BYTES) == 0);
-  assert(srv_c.ca_spki_len == cli_c.ca_spki_len);
-  assert(memcmp(srv_c.ca_spki, cli_c.ca_spki, srv_c.ca_spki_len) == 0);
+  assert(srv_c.ca_cert_pem && srv_c.ca_cert_pem_len > 0);
+  assert(cli_c.ca_cert_pem && cli_c.ca_cert_pem_len > 0);
+  assert(srv_c.cert_pem && srv_c.cert_pem_len > 0);
+  assert(srv_c.key_pem && srv_c.key_pem_len > 0);
+  assert(cli_c.cert_pem && cli_c.cert_pem_len > 0);
+  assert(cli_c.key_pem && cli_c.key_pem_len > 0);
 
   uint8_t k_bad[QLINQ_VPN_KEY_BYTES];
   memcpy(k_bad, k1, QLINQ_VPN_KEY_BYTES);
   k_bad[0] ^= 0x01U;
-  assert(qlinq_vpn_credentials_create(k_bad, QLINQ_VPN_ROLE_CLIENT, "127.0.0.1",
-                                      &bad_c, err, sizeof(err)));
+  assert(qlinq_vpn_credentials_create(k_bad, QLINQ_VPN_ROLE_CLIENT, &bad_c, err,
+                                      sizeof(err)));
   assert(memcmp(srv_c.auth_token, bad_c.auth_token,
                 QLINQ_VPN_AUTH_TOKEN_BYTES) != 0);
 
-  FILE *cert_file = fopen(cli_c.cert_path, "r");
-  assert(cert_file);
-  X509 *cert = PEM_read_X509(cert_file, NULL, NULL, NULL);
-  fclose(cert_file);
+  BIO *ca_bio = BIO_new_mem_buf(srv_c.ca_cert_pem, (int)srv_c.ca_cert_pem_len);
+  assert(ca_bio);
+  X509 *srv_ca = PEM_read_bio_X509(ca_bio, NULL, NULL, NULL);
+  BIO_free(ca_bio);
+  assert(srv_ca);
+  EVP_PKEY *srv_ca_pub = X509_get_pubkey(srv_ca);
+  assert(srv_ca_pub);
+
+  BIO *bio = BIO_new_mem_buf(cli_c.cert_pem, (int)cli_c.cert_pem_len);
+  assert(bio);
+  X509 *cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+  BIO_free(bio);
   assert(cert);
-  unsigned char *der = NULL;
-  int der_len = i2d_X509(cert, &der);
-  assert(der_len > 0);
-  assert(qlinq_vpn_credentials_verify_peer_der(&srv_c, der, (size_t)der_len));
-  assert(!qlinq_vpn_credentials_verify_peer_der(&cli_c, der, (size_t)der_len));
-  assert(!qlinq_vpn_credentials_verify_peer_der(&bad_c, der, (size_t)der_len));
-  assert(
-      !qlinq_vpn_credentials_verify_peer_der(&srv_c, der, (size_t)der_len - 1));
-  OPENSSL_free(der);
+  assert(X509_verify(cert, srv_ca_pub) == 1);
+  unsigned char spki_digest[EVP_MAX_MD_SIZE];
+  unsigned int spki_digest_len = 0;
+  assert(ASN1_item_digest(ASN1_ITEM_rptr(X509_PUBKEY), EVP_sha256(),
+                          X509_get_X509_PUBKEY(cert), spki_digest,
+                          &spki_digest_len));
+  assert(spki_digest_len == QLINQ_VPN_SPKI_SHA256_BYTES);
+  assert(memcmp(srv_c.expected_peer_spki_sha256, spki_digest,
+                QLINQ_VPN_SPKI_SHA256_BYTES) == 0);
+  assert(memcmp(cli_c.expected_peer_spki_sha256, spki_digest,
+                QLINQ_VPN_SPKI_SHA256_BYTES) != 0);
+  assert(memcmp(bad_c.expected_peer_spki_sha256, spki_digest,
+                QLINQ_VPN_SPKI_SHA256_BYTES) != 0);
   X509_free(cert);
+  EVP_PKEY_free(srv_ca_pub);
+  X509_free(srv_ca);
+
+  qlinq_vpn_credentials_clear_pem(&srv_c);
+  assert(!srv_c.ca_cert_pem && srv_c.ca_cert_pem_len == 0);
+  assert(!srv_c.cert_pem && srv_c.cert_pem_len == 0);
+  assert(!srv_c.key_pem && srv_c.key_pem_len == 0);
+  assert(memcmp(srv_c.auth_token, cli_c.auth_token,
+                QLINQ_VPN_AUTH_TOKEN_BYTES) == 0);
 
   qlinq_vpn_credentials_destroy(&srv_c);
   qlinq_vpn_credentials_destroy(&cli_c);
@@ -506,8 +531,8 @@ static void test_ios_bridge(uint16_t port) {
 
   char resolved[128] = {0};
   qlinq_vpn_ios_handle_t *ios = qlinq_vpn_ios_start(
-      "127.0.0.1", port, key, "fixedrate", false, 1380, "/tmp",
-      on_ios_rx_packet, on_ios_state, &ios_ctx, err, sizeof(err));
+      "127.0.0.1", port, key, "fixedrate", false, 1380, on_ios_rx_packet,
+      on_ios_state, &ios_ctx, err, sizeof(err));
   assert(ios != NULL);
   assert(qlinq_vpn_ios_wait_ready(ios, 5000, resolved, sizeof(resolved), err,
                                   sizeof(err)));
@@ -1383,7 +1408,7 @@ static void test_dns_deadline_and_ios_async_cancel(void) {
   t0 = test_now_ms();
   qlinq_vpn_ios_handle_t *ios =
       qlinq_vpn_ios_start("localhost", 29499, key, "fixedrate", false, 1380,
-                          "/tmp", NULL, NULL, NULL, err, sizeof(err));
+                          NULL, NULL, NULL, err, sizeof(err));
   assert(ios != NULL);
   ios_wait_arg_t warg = {.h = ios, .ready = true};
   pthread_t th;

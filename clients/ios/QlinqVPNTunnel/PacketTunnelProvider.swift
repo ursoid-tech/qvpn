@@ -69,7 +69,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         let cfg = profile.serverConfig
-        let tempDir = FileManager.default.temporaryDirectory.path
 
         lifecycleQueue.async {
             guard self.nativeHandle == nil, !self.isStarting else {
@@ -94,7 +93,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     cfg.deliveryMode.rawValue,
                     cfg.multipathEnabled,
                     cfg.mtu,
-                    tempDir,
                     nativePacketCallback,
                     nativeStateCallback,
                     selfPtr,

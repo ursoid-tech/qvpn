@@ -101,7 +101,7 @@ class QlinqVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        operations.execute { QlinqVpnNative.bindService(this, cacheDir.absolutePath) }
+        operations.execute { QlinqVpnNative.bindService(this) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -417,7 +417,7 @@ class QlinqVpnService : VpnService() {
             requestCellularForMultipath(false)
             operations.execute { QlinqVpnNative.stop() }
         }
-        operations.execute { QlinqVpnNative.bindService(null, null) }
+        operations.execute { QlinqVpnNative.bindService(null) }
         super.onDestroy()
     }
 

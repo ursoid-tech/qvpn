@@ -37,7 +37,6 @@ static jmethodID g_protect_mid;
 static jmethodID g_net_handle_mid;
 static jmethodID g_state_mid;
 static qlinq_vpn_session_t *g_session;
-static char g_cache_dir[256];
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
   (void)reserved;
@@ -170,20 +169,11 @@ static void android_on_log(int level, const char *msg, void *user_data) {
 }
 
 JNIEXPORT void JNICALL Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_bindService(
-    JNIEnv *env, jclass clazz, jobject svc, jstring cache_dir) {
+    JNIEnv *env, jclass clazz, jobject svc) {
   (void)clazz;
   JavaVM *vm = NULL;
   if ((*env)->GetJavaVM(env, &vm) == JNI_OK)
     g_jvm = vm;
-
-  if (cache_dir) {
-    const char *cdir = (*env)->GetStringUTFChars(env, cache_dir, NULL);
-    if (cdir) {
-      snprintf(g_cache_dir, sizeof(g_cache_dir), "%s", cdir);
-      setenv("TMPDIR", g_cache_dir, 1);
-      (*env)->ReleaseStringUTFChars(env, cache_dir, cdir);
-    }
-  }
 
   pthread_mutex_lock(&g_mu);
   if (g_service) {
@@ -322,18 +312,11 @@ Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_isRunning(JNIEnv *env,
 
 JNIEXPORT jint JNICALL Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_test(
     JNIEnv *env, jclass clazz, jstring server, jint port, jbyteArray key_arr,
-    jstring delivery_mode, jstring cache_dir) {
+    jstring delivery_mode) {
   (void)clazz;
   if (!server || !key_arr || port <= 0 || port > 65535 ||
       (*env)->GetStringUTFLength(env, server) >= 256)
     return -1;
-  if (cache_dir) {
-    const char *cdir = (*env)->GetStringUTFChars(env, cache_dir, NULL);
-    if (cdir) {
-      setenv("TMPDIR", cdir, 1);
-      (*env)->ReleaseStringUTFChars(env, cache_dir, cdir);
-    }
-  }
   jsize key_len = (*env)->GetArrayLength(env, key_arr);
   if (key_len != (jsize)QLINQ_VPN_KEY_BYTES)
     return -1;

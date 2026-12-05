@@ -45,17 +45,15 @@ static void bridge_on_state(qlinq_vpn_state_t state, const char *detail,
 qlinq_vpn_ios_handle_t *
 qlinq_vpn_ios_start(const char *server_host, uint16_t port,
                     const uint8_t *key32, const char *mode_name, bool multipath,
-                    uint16_t mtu, const char *temp_dir,
-                    qlinq_vpn_ios_packet_cb cb, qlinq_vpn_ios_state_cb state_cb,
-                    void *cb_ctx, char *err_buf, size_t err_cap) {
+                    uint16_t mtu, qlinq_vpn_ios_packet_cb cb,
+                    qlinq_vpn_ios_state_cb state_cb, void *cb_ctx,
+                    char *err_buf, size_t err_cap) {
   if (!server_host || !*server_host || strlen(server_host) >= 256 || !key32 ||
       port == 0) {
     if (err_buf && err_cap)
       snprintf(err_buf, err_cap, "invalid server or key parameters");
     return NULL;
   }
-  if (temp_dir && *temp_dir)
-    setenv("TMPDIR", temp_dir, 1);
 
   qlinq_vpn_ios_handle_t *h = calloc(1, sizeof(*h));
   if (!h)

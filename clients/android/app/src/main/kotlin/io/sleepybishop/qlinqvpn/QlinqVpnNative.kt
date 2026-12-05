@@ -5,7 +5,7 @@ object QlinqVpnNative {
         System.loadLibrary("qlinq_vpn")
     }
 
-    external fun bindService(service: Any?, cacheDir: String?)
+    external fun bindService(service: Any?)
 
     external fun start(
         tunFd: Int,
@@ -28,7 +28,6 @@ object QlinqVpnNative {
         port: Int,
         key: ByteArray,
         deliveryMode: String,
-        cacheDir: String?,
     ): Int
 
     external fun getStats(): LongArray

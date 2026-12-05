@@ -526,7 +526,6 @@ fun MainScreen() {
                                     p,
                                     kb,
                                     deliveryMode,
-                                    context.cacheDir.absolutePath,
                                 )
                             }.getOrDefault(-1)
                             withContext(Dispatchers.Main) {

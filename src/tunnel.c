@@ -4,7 +4,8 @@
 #include "os.h"
 #include "transport.h"
 #include "transport_drive.h"
-#include "transport_internal.h"
+#include "transport_paths.h"
+#include "transport_tracks.h"
 #include "transport_udp.h"
 #include "transport_wire.h"
 
@@ -16,8 +17,6 @@
 #include <netdb.h>
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
-#include <openssl/x509.h>
-#include <openssl/x509_vfy.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -55,11 +54,6 @@ typedef struct {
   socklen_t local_len;
   uint32_t ifindex;
 } qlinq_vpn_udp_slot_t;
-
-typedef struct {
-  ptls_openssl_override_verify_certificate_t super;
-  const qlinq_vpn_credentials_t *creds;
-} qlinq_vpn_cert_override_t;
 
 struct qlinq_vpn_session {
   qlinq_vpn_config_t cfg;
@@ -343,7 +337,6 @@ typedef struct {
   qlinq_vpn_session_t *session;
   volatile sig_atomic_t *ext_stop;
   qlinq_vpn_credentials_t creds;
-  qlinq_vpn_cert_override_t cert_override;
 
   transport_t *transport;
   transport_conn_t *active_conn;
@@ -427,37 +420,6 @@ static void update_state(qlinq_vpn_runtime_t *rt, qlinq_vpn_state_t st,
   }
   if (rt->cfg->state_cb)
     rt->cfg->state_cb(st, detail ? detail : "", rt->cfg->state_user_data);
-}
-
-/* enforce cryptographic SPKI pinning even when server sits behind NAT */
-static int cert_override_cb(ptls_openssl_override_verify_certificate_t *_self,
-                            ptls_t *tls, int ret, int ossl_x509_err, X509 *cert,
-                            STACK_OF(X509) * chain) {
-  (void)tls;
-  (void)chain;
-  qlinq_vpn_cert_override_t *self = (qlinq_vpn_cert_override_t *)_self;
-  if (!cert || !self || !self->creds)
-    return PTLS_ALERT_BAD_CERTIFICATE;
-
-  unsigned char *der = NULL;
-  int der_len = i2d_X509(cert, &der);
-  if (der_len <= 0) {
-    OPENSSL_free(der);
-    return PTLS_ALERT_BAD_CERTIFICATE;
-  }
-  bool pinned_ok = qlinq_vpn_credentials_verify_peer_der(
-      self->creds, (const uint8_t *)der, (size_t)der_len);
-  OPENSSL_free(der);
-
-  if (!pinned_ok)
-    return PTLS_ALERT_BAD_CERTIFICATE;
-
-  if (ret == 0)
-    return 0;
-  if (ossl_x509_err == X509_V_ERR_IP_ADDRESS_MISMATCH ||
-      ossl_x509_err == X509_V_ERR_HOSTNAME_MISMATCH)
-    return 0;
-  return ret;
 }
 
 static bool bind_socket_to_if(qlinq_vpn_runtime_t *rt, int fd, int family,
@@ -1224,27 +1186,24 @@ static void fail_client_session(qlinq_vpn_runtime_t *rt, const char *reason) {
   update_state(rt, QLINQ_VPN_STATE_FAILED, rt->fatal_reason);
 }
 
-static bool classify_fatal_client_close(bool app_error, bool is_quic,
-                                        int64_t raw_error, uint64_t code,
-                                        const char *reason,
+static bool classify_fatal_client_close(const transport_disconnect_t *info,
                                         const char **msg_out) {
-  bool replaced = app_error && code == QLINQ_VPN_APP_ERROR_CODE_REPLACED;
-  /* local picotls alerts use 1..0x1ff; remote QUIC alerts use CRYPTO_ERROR */
-  bool ptls_alert = !is_quic && raw_error > 0 && raw_error < 0x200;
-  bool fatal_crypto =
-      ptls_alert || (!app_error && is_quic && code >= 0x100U && code <= 0x1ffU);
+  bool replaced = info->application_error &&
+                  info->error_code == QLINQ_VPN_APP_ERROR_CODE_REPLACED;
+  bool fatal_crypto = !info->application_error && info->quic_error &&
+                      info->error_code >= 0x100U && info->error_code <= 0x1ffU;
   bool fatal_app =
-      replaced ||
-      (app_error &&
-       (code == 0x101U || code == 0x103U ||
-        (code == 0x100U && reason && strstr(reason, "delivery mode") != NULL)));
+      replaced || (info->application_error &&
+                   (info->error_code == 0x101U || info->error_code == 0x103U ||
+                    (info->error_code == 0x100U && info->reason &&
+                     strstr(info->reason, "delivery mode") != NULL)));
   if (!fatal_crypto && !fatal_app)
     return false;
   if (msg_out) {
-    *msg_out = replaced                ? "session replaced by newer client"
-               : (reason && reason[0]) ? reason
-               : fatal_crypto          ? "TLS certificate or handshake rejected"
-                                       : "authentication failed";
+    *msg_out = replaced ? "session replaced by newer client"
+               : (info->reason && info->reason[0]) ? info->reason
+               : fatal_crypto ? "TLS certificate or handshake rejected"
+                              : "authentication failed";
   }
   return true;
 }
@@ -1252,24 +1211,12 @@ static bool classify_fatal_client_close(bool app_error, bool is_quic,
 /* inspect closing QUIC state before 3*PTO drain so fatal TLS errors fail fast
  */
 static void check_client_closing_error(qlinq_vpn_runtime_t *rt) {
-  if (rt->cfg->role != QLINQ_VPN_ROLE_CLIENT || rt->fatal_failed ||
-      !rt->transport || !rt->transport->client_conn ||
-      !rt->transport->client_conn->quic)
-    return;
-  quicly_conn_t *q = rt->transport->client_conn->quic;
-  if (quicly_get_state(q) < QUICLY_STATE_CLOSING)
-    return;
-  uint64_t offending = UINT64_MAX;
-  const char *reason = NULL;
-  int is_remote = 0;
-  quicly_error_t cerr =
-      quicly_get_close_reason(q, &offending, &reason, &is_remote);
-  bool is_quic = QUICLY_ERROR_IS_QUIC(cerr);
-  bool app_err = QUICLY_ERROR_IS_QUIC_APPLICATION(cerr);
-  uint64_t code = is_quic ? QUICLY_ERROR_GET_ERROR_CODE(cerr) : (uint64_t)cerr;
+  transport_disconnect_t info;
   const char *msg = NULL;
-  if (classify_fatal_client_close(app_err, is_quic, (int64_t)cerr, code, reason,
-                                  &msg))
+  if (rt->cfg->role != QLINQ_VPN_ROLE_CLIENT || rt->fatal_failed ||
+      !rt->transport || !transport_get_client_close(rt->transport, &info))
+    return;
+  if (classify_fatal_client_close(&info, &msg))
     fail_client_session(rt, msg);
 }
 
@@ -1417,9 +1364,7 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
       rt->dropped_packets++;
       break;
     }
-    bool grouped =
-        transport_get_receive_track_profile(rt->transport, &ev->track_id)
-            .grouped_records;
+    bool grouped = transport_track_profile(&ev->track_id).grouped_records;
     if (!grouped) {
       deliver_inner_packet(rt, ev->object.data, ev->object.size);
     } else {
@@ -1449,12 +1394,7 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
     if (rt->cfg->role == QLINQ_VPN_ROLE_CLIENT && !rt->fatal_failed &&
         (was_active || rt->active_conn == NULL)) {
       const char *msg = NULL;
-      bool is_quic =
-          QUICLY_ERROR_IS_QUIC((quicly_error_t)ev->disconnect.raw_error);
-      if (classify_fatal_client_close(ev->disconnect.application_error, is_quic,
-                                      ev->disconnect.raw_error,
-                                      ev->disconnect.error_code,
-                                      ev->disconnect.reason, &msg)) {
+      if (classify_fatal_client_close(&ev->disconnect, &msg)) {
         fail_client_session(rt, msg);
       } else if (was_active && !rt->test_only) {
         update_state(rt, QLINQ_VPN_STATE_RECONNECTING,
@@ -1656,8 +1596,12 @@ static void collect_stats_snapshot(qlinq_vpn_runtime_t *rt,
   out->active_paths = active_paths;
   out->path_count = path_count;
   out->connected = rt->peer_ready;
-  out->multipath_negotiated = rt->active_conn && rt->active_conn->quic &&
-                              quicly_is_multipath(rt->active_conn->quic) != 0;
+  transport_conn_stats_t cstats;
+  memset(&cstats, 0, sizeof(cstats));
+  out->multipath_negotiated =
+      rt->transport && rt->active_conn &&
+      transport_get_conn_stats(rt->transport, rt->active_conn, &cstats) &&
+      cstats.multipath_negotiated;
 }
 
 static void sync_session_stats(qlinq_vpn_runtime_t *rt) {
@@ -2004,10 +1948,8 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     }
   }
 
-  const char *san_hint =
-      cfg->role == QLINQ_VPN_ROLE_SERVER ? cfg->bind_ip : remote_ip;
-  if (!qlinq_vpn_credentials_create(cfg->key, cfg->role, san_hint, &rt->creds,
-                                    err_buf, err_cap)) {
+  if (!qlinq_vpn_credentials_create(cfg->key, cfg->role, &rt->creds, err_buf,
+                                    err_cap)) {
     update_state(rt, QLINQ_VPN_STATE_FAILED, "credential derivation failed");
     goto cleanup;
   }
@@ -2119,11 +2061,15 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
       .quic_idle_timeout_ms = 30000,
       .path_probe_interval_ms = 5000,
       .fec_assembler_timeout_ms = 250,
-      .cert_file = rt->creds.cert_path,
-      .key_file = rt->creds.key_path,
-      .ca_file = rt->creds.ca_cert_path,
       .verify_peer = true,
       .tls_group_policy = tls_policy,
+      .certificate_pem = {rt->creds.cert_pem, rt->creds.cert_pem_len},
+      .private_key_pem = {rt->creds.key_pem, rt->creds.key_pem_len},
+      .trust_store_pem = {rt->creds.ca_cert_pem, rt->creds.ca_cert_pem_len},
+      .peer_spki_sha256 = {rt->creds.expected_peer_spki_sha256,
+                           sizeof(rt->creds.expected_peer_spki_sha256)},
+      .tls_server_name =
+          cfg->role == QLINQ_VPN_ROLE_CLIENT ? QLINQ_VPN_TLS_SERVER_NAME : NULL,
       .callback = on_transport_event,
       .user_data = rt,
       .log_callback = on_transport_log,
@@ -2152,8 +2098,8 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
   }
 
   rt->transport = transport_drive_create(&tcfg);
-  /* remove temporary PEM files immediately now that TLS keys are in RAM */
-  qlinq_vpn_credentials_unlink_files(&rt->creds);
+  /* cleanse and release in-memory PEM buffers once transport has loaded them */
+  qlinq_vpn_credentials_clear_pem(&rt->creds);
 
   if (!rt->transport) {
     if (err_buf && err_cap)
@@ -2162,10 +2108,6 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     goto cleanup;
   }
 
-  /* pin peer X.509 SPKI and permit NAT address translation on verified peers */
-  rt->cert_override.super.cb = cert_override_cb;
-  rt->cert_override.creds = &rt->creds;
-  rt->transport->verifier.override_callback = &rt->cert_override.super;
   if (cfg->role == QLINQ_VPN_ROLE_SERVER)
     update_state(rt, QLINQ_VPN_STATE_CONNECTED, "listening");
 

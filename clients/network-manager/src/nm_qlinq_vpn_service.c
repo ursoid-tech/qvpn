@@ -809,16 +809,6 @@ int main(int argc, char **argv) {
     }
   }
 
-  /* use NM runtime tmpfs on system bus so SELinux NetworkManager_t permits
-   * mkdtemp */
-  if (!use_session_bus) {
-    const char *tmpdir = getenv("TMPDIR");
-    if ((!tmpdir || !*tmpdir) &&
-        access("/run/NetworkManager", W_OK | X_OK) == 0) {
-      (void)setenv("TMPDIR", "/run/NetworkManager", 1);
-    }
-  }
-
   nm_plugin_ctx_t ctx;
   memset(&ctx, 0, sizeof(ctx));
   ctx.tun_fd = -1;

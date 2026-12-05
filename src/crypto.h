@@ -3,45 +3,35 @@
 
 #include "qlinq_vpn.h"
 
-#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#ifndef PATH_MAX
-#define PATH_MAX 4096
-#endif
-
 #define QLINQ_VPN_AUTH_TOKEN_BYTES 32U
-#define QLINQ_VPN_PUBKEY_SPKI_MAX 128U
+#define QLINQ_VPN_SPKI_SHA256_BYTES 32U
+#define QLINQ_VPN_TLS_SERVER_NAME "qlinq-vpn.internal"
 
 typedef struct {
-  char dir[PATH_MAX];
-  char ca_cert_path[PATH_MAX];
-  char cert_path[PATH_MAX];
-  char key_path[PATH_MAX];
+  uint8_t *ca_cert_pem;
+  size_t ca_cert_pem_len;
+  uint8_t *cert_pem;
+  size_t cert_pem_len;
+  uint8_t *key_pem;
+  size_t key_pem_len;
   uint8_t auth_token[QLINQ_VPN_AUTH_TOKEN_BYTES];
-  uint8_t expected_peer_spki[QLINQ_VPN_PUBKEY_SPKI_MAX];
-  size_t expected_peer_spki_len;
-  uint8_t ca_spki[QLINQ_VPN_PUBKEY_SPKI_MAX];
-  size_t ca_spki_len;
+  uint8_t expected_peer_spki_sha256[QLINQ_VPN_SPKI_SHA256_BYTES];
 } qlinq_vpn_credentials_t;
 
-/* deterministically materialize mTLS certs + auth token from 32-byte key */
+/* deterministically derive in-memory mTLS PEMs, SPKI pin, and auth token */
 bool qlinq_vpn_credentials_create(const uint8_t master_key[QLINQ_VPN_KEY_BYTES],
                                   qlinq_vpn_role_t role,
-                                  const char *peer_ip_hint,
                                   qlinq_vpn_credentials_t *out, char *err_buf,
                                   size_t err_cap);
 
-/* remove temporary PEM files once loaded into memory */
-void qlinq_vpn_credentials_unlink_files(qlinq_vpn_credentials_t *creds);
+/* cleanse and release in-memory PEM buffers once loaded into transport */
+void qlinq_vpn_credentials_clear_pem(qlinq_vpn_credentials_t *creds);
 
-/* zeroize sensitive buffers and remove temp directory */
+/* cleanse all sensitive buffers and free PEM memory */
 void qlinq_vpn_credentials_destroy(qlinq_vpn_credentials_t *creds);
-
-/* verify DER X.509 cert matches derived CA + expected peer public key */
-bool qlinq_vpn_credentials_verify_peer_der(const qlinq_vpn_credentials_t *creds,
-                                           const uint8_t *der, size_t der_len);
 
 #endif /* QLINQ_VPN_CRYPTO_H */
