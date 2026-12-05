@@ -573,8 +573,9 @@ static gboolean poll_session_status(gpointer user_data) {
 
 static void on_session_state(qlinq_vpn_state_t state, const char *detail,
                              void *user_data) {
-  (void)detail;
   nm_plugin_ctx_t *ctx = user_data;
+  if (state == QLINQ_VPN_STATE_FAILED && detail && *detail)
+    fprintf(stderr, "nm-qlinq-vpn-service: session failed: %s\n", detail);
   g_atomic_int_set(&ctx->session_state, (gint)state);
 }
 
@@ -805,6 +806,16 @@ int main(int argc, char **argv) {
              "[--mock-tun]\n",
              argv[0]);
       return 0;
+    }
+  }
+
+  /* use NM runtime tmpfs on system bus so SELinux NetworkManager_t permits
+   * mkdtemp */
+  if (!use_session_bus) {
+    const char *tmpdir = getenv("TMPDIR");
+    if ((!tmpdir || !*tmpdir) &&
+        access("/run/NetworkManager", W_OK | X_OK) == 0) {
+      (void)setenv("TMPDIR", "/run/NetworkManager", 1);
     }
   }
 

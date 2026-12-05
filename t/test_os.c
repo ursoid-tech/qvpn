@@ -115,17 +115,17 @@ static void test_exact_and_idempotent_cleanup(void) {
   assert(qlinq_vpn_os_setup_network(&cfg, "qvtest0", "198.51.100.1", &state,
                                     err, sizeof(err)));
   assert(state.applied != 0);
-  expect_log(CLIENT_ADDR_ADD CLIENT_LINK_UP CLIENT_ROUTE_ADD CLIENT_LAST_ADD);
+  expect_log(CLIENT_LINK_UP CLIENT_ADDR_ADD CLIENT_ROUTE_ADD CLIENT_LAST_ADD);
   /* reusing an active state ledger must be rejected */
   assert(!qlinq_vpn_os_setup_network(&cfg, "qvtest0", "198.51.100.1", &state,
                                      err, sizeof(err)));
-  expect_log(CLIENT_ADDR_ADD CLIENT_LINK_UP CLIENT_ROUTE_ADD CLIENT_LAST_ADD);
+  expect_log(CLIENT_LINK_UP CLIENT_ADDR_ADD CLIENT_ROUTE_ADD CLIENT_LAST_ADD);
   clear_log();
   assert(
       qlinq_vpn_os_teardown_network(&cfg, "qvtest0", "198.51.100.1", &state));
   assert(state.applied == 0);
-  expect_log(CLIENT_LAST_DELETE CLIENT_ROUTE_DELETE CLIENT_LINK_DOWN
-                 CLIENT_ADDR_DELETE);
+  expect_log(CLIENT_LAST_DELETE CLIENT_ROUTE_DELETE CLIENT_ADDR_DELETE
+                 CLIENT_LINK_DOWN);
   clear_log();
   assert(
       qlinq_vpn_os_teardown_network(&cfg, "qvtest0", "198.51.100.1", &state));
@@ -146,8 +146,8 @@ static void test_ipv6_failure_rollback(void) {
                                      err, sizeof(err)));
   assert(err[0] && state.applied == 0);
   /* unapplied IPv6 rule must not be deleted on rollback */
-  expect_log(CLIENT_ADDR_ADD CLIENT_LINK_UP CLIENT_ROUTE_ADD CLIENT_LAST_ADD
-                 CLIENT_ROUTE_DELETE CLIENT_LINK_DOWN CLIENT_ADDR_DELETE);
+  expect_log(CLIENT_LINK_UP CLIENT_ADDR_ADD CLIENT_ROUTE_ADD CLIENT_LAST_ADD
+                 CLIENT_ROUTE_DELETE CLIENT_ADDR_DELETE CLIENT_LINK_DOWN);
   assert(unsetenv("QVPN_FAIL_COMMAND") == 0);
   puts("ok 2 - IPv6 setup failure rolls back IPv4 and successful IPv6 changes");
 }
@@ -165,9 +165,9 @@ static void test_existing_route_preserved(void) {
   assert(state.applied == 0);
   /* preserve pre-existing default route when add fails */
   expect_log(
-      CLIENT_ADDR_ADD CLIENT_LINK_UP CLIENT_SRV_ROUTE_ADD
+      CLIENT_LINK_UP CLIENT_ADDR_ADD CLIENT_SRV_ROUTE_ADD
       "ip route add default dev qvtest0 table 42069\n" CLIENT_SRV_ROUTE_DELETE
-          CLIENT_LINK_DOWN CLIENT_ADDR_DELETE);
+          CLIENT_ADDR_DELETE CLIENT_LINK_DOWN);
   assert(unsetenv("QVPN_FAIL_COMMAND") == 0);
   puts("ok 3 - an existing default route is preserved when add fails");
 }
@@ -186,20 +186,20 @@ static void test_partial_server_nat_rollback(void) {
   assert(state.applied == 0 && strcmp(state.ext_if, "wan0") == 0);
   expect_log(
       "sysctl -w net.ipv4.ip_forward=1\n"
+      "ip link set dev qvtest0 up\n"
       "ip addr add 192.168.192.254 peer 192.168.192.1 dev qvtest0\n"
       "ip -6 addr add 64:ff9b::c0a8:c0fe peer 64:ff9b::c0a8:c001/128 dev "
       "qvtest0\n"
-      "ip link set dev qvtest0 up\n"
       "iptables -w -t nat -A POSTROUTING -o wan0 -s 192.168.192.1 -j "
       "MASQUERADE\n"
       "iptables -w -t filter -A FORWARD -i qvtest0 -o wan0 -s 192.168.192.1 -j "
       "ACCEPT\n"
       "iptables -w -t nat -D POSTROUTING -o wan0 -s 192.168.192.1 -j "
       "MASQUERADE\n"
-      "ip link set dev qvtest0 down\n"
       "ip -6 addr delete 64:ff9b::c0a8:c0fe peer 64:ff9b::c0a8:c001/128 dev "
       "qvtest0\n"
-      "ip addr delete 192.168.192.254 peer 192.168.192.1 dev qvtest0\n");
+      "ip addr delete 192.168.192.254 peer 192.168.192.1 dev qvtest0\n"
+      "ip link set dev qvtest0 down\n");
   clear_log();
   assert(qlinq_vpn_os_teardown_network(&cfg, "qvtest0", "", &state));
   expect_log("");
@@ -221,8 +221,8 @@ static void test_failed_cleanup_retry(void) {
   assert(
       !qlinq_vpn_os_teardown_network(&cfg, "qvtest0", "198.51.100.1", &state));
   assert(state.applied != 0);
-  expect_log(CLIENT_LAST_DELETE CLIENT_ROUTE_DELETE CLIENT_LINK_DOWN
-                 CLIENT_ADDR_DELETE);
+  expect_log(CLIENT_LAST_DELETE CLIENT_ROUTE_DELETE CLIENT_ADDR_DELETE
+                 CLIENT_LINK_DOWN);
   assert(unsetenv("QVPN_FAIL_COMMAND") == 0);
   clear_log();
   assert(
@@ -294,8 +294,8 @@ static void test_client_gateway_and_auto_server_route(void) {
       "ip rule delete priority 14139 not fwmark 42069 table 42069\n"
       "ip rule delete priority 14138 table main suppress_prefixlength "
       "0\n"
-      "ip route delete default dev qvtest0 table 42069\n" CLIENT_LINK_DOWN
-          CLIENT_ADDR_DELETE);
+      "ip route delete default dev qvtest0 table 42069\n" CLIENT_ADDR_DELETE
+          CLIENT_LINK_DOWN);
   assert(unsetenv("QVPN_FAIL_COMMAND") == 0);
   assert(unsetenv("QVPN_FAKE_EXACT_ROUTE") == 0);
 

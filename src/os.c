@@ -826,10 +826,10 @@ static bool change_network(const qlinq_vpn_config_t *cfg, const char *if_name,
     char **argv;
     bool needed;
   } commands[] = {
+      /* bring TUN up first so reverse teardown deletes IPv6 before link down */
+      {NET_LINK, link, true},
       {NET_ADDR4, addr4, true},
       {NET_ADDR6, addr6, cfg->block_ipv6_leak},
-      /* bring TUN up before installing default routes referencing it */
-      {NET_LINK, link, true},
       {NET_NAT, nat, cfg->role == QLINQ_VPN_ROLE_SERVER},
       {NET_FORWARD_OUT, fwd_out, cfg->role == QLINQ_VPN_ROLE_SERVER},
       {NET_FORWARD_IN, fwd_in, cfg->role == QLINQ_VPN_ROLE_SERVER},

@@ -378,6 +378,9 @@ typedef struct {
   size_t tun_tx_count;
   char tun_ifname[IFNAMSIZ];
   char default_ifname[IFNAMSIZ];
+  char primary_ip[64];
+  struct sockaddr_storage remote_addr;
+  socklen_t remote_addr_len;
   bool is_loopback_peer;
 
   uint64_t tx_packets;
@@ -842,6 +845,122 @@ static bool discovered_contains_addr(const qlinq_vpn_discovered_iface_t *list,
   return false;
 }
 
+static bool
+discovered_contains_ifname_family(const qlinq_vpn_discovered_iface_t *list,
+                                  size_t count, const char *ifname,
+                                  sa_family_t family) {
+  for (size_t i = 0; i < count; i++) {
+    if (list[i].addr.ss_family == family && strcmp(list[i].ifname, ifname) == 0)
+      return true;
+  }
+  return false;
+}
+
+/* query kernel FIB for the wildcard socket's live source IP and interface */
+static bool probe_primary_egress(qlinq_vpn_runtime_t *rt,
+                                 const struct ifaddrs *ifa,
+                                 struct sockaddr_storage *addr_out,
+                                 char ifname_out[IFNAMSIZ]) {
+  if (ifname_out)
+    ifname_out[0] = '\0';
+  if (!rt || rt->cfg->role != QLINQ_VPN_ROLE_CLIENT || rt->is_loopback_peer ||
+      rt->remote_addr_len == 0 ||
+      (rt->cfg->bind_ip[0] && strcmp(rt->cfg->bind_ip, "auto") != 0))
+    return false;
+
+  int fd = socket(rt->remote_addr.ss_family, SOCK_DGRAM, 0);
+  if (fd < 0)
+    return false;
+
+  int flags = fcntl(fd, F_GETFD, 0);
+  if (flags >= 0)
+    (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+
+#if defined(__linux__) && defined(SO_MARK)
+  if (!rt->test_only && rt->cfg->configure_os_network) {
+    uint32_t mark =
+        rt->cfg->fwmark ? rt->cfg->fwmark : QLINQ_VPN_DEFAULT_FWMARK;
+    if (setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) != 0) {
+      close(fd);
+      return false;
+    }
+  }
+#endif
+  if (rt->cfg->protect_fd &&
+      rt->cfg->protect_fd(fd, rt->cfg->protect_user_data) != 0) {
+    close(fd);
+    return false;
+  }
+
+  struct sockaddr_storage local;
+  memset(&local, 0, sizeof(local));
+  socklen_t local_len = sizeof(local);
+  bool ok = connect(fd, (const struct sockaddr *)&rt->remote_addr,
+                    rt->remote_addr_len) == 0 &&
+            getsockname(fd, (struct sockaddr *)&local, &local_len) == 0;
+  close(fd);
+  if (!ok)
+    return false;
+
+  if (local.ss_family == AF_INET)
+    ((struct sockaddr_in *)&local)->sin_port = 0;
+  else if (local.ss_family == AF_INET6)
+    ((struct sockaddr_in6 *)&local)->sin6_port = 0;
+  else
+    return false;
+
+  if (transport_address_is_wildcard((const struct sockaddr *)&local))
+    return false;
+
+  char ip_str[64];
+  if (getnameinfo((const struct sockaddr *)&local, local_len, ip_str,
+                  sizeof(ip_str), NULL, 0, NI_NUMERICHOST) != 0)
+    return false;
+
+  /* ignore tunnel self-loop addresses if caller omitted server route */
+  const void *raw =
+      local.ss_family == AF_INET
+          ? (const void *)&((const struct sockaddr_in *)&local)->sin_addr
+          : (const void *)&((const struct sockaddr_in6 *)&local)->sin6_addr;
+  if (ip_equals_text(local.ss_family, raw,
+                     local.ss_family == AF_INET ? rt->cfg->local_tun_ip
+                                                : rt->cfg->local_tun_ip6))
+    return false;
+
+  for (const struct ifaddrs *it = ifa; it; it = it->ifa_next) {
+    if (!it->ifa_addr || !it->ifa_name || (it->ifa_flags & IFF_UP) == 0 ||
+        (it->ifa_flags & IFF_LOOPBACK) != 0 || is_loopback_ifname(it->ifa_name))
+      continue;
+    if (rt->tun_ifname[0] && strcmp(it->ifa_name, rt->tun_ifname) == 0)
+      return false;
+    if (rt->cfg->tun_name[0] && strcmp(rt->cfg->tun_name, "auto") != 0 &&
+        strcmp(it->ifa_name, rt->cfg->tun_name) == 0)
+      return false;
+    if (transport_address_equal(it->ifa_addr,
+                                (const struct sockaddr *)&local)) {
+      snprintf(rt->default_ifname, sizeof(rt->default_ifname), "%.*s",
+               (int)(sizeof(rt->default_ifname) - 1U), it->ifa_name);
+      snprintf(rt->primary_ip, sizeof(rt->primary_ip), "%s", ip_str);
+      if (ifname_out) {
+        snprintf(ifname_out, IFNAMSIZ, "%.*s", (int)(IFNAMSIZ - 1U),
+                 it->ifa_name);
+      }
+      if (addr_out)
+        *addr_out = local;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void refresh_primary_egress_label(qlinq_vpn_runtime_t *rt) {
+  struct ifaddrs *ifa = NULL;
+  if (getifaddrs(&ifa) != 0 || !ifa)
+    return;
+  (void)probe_primary_egress(rt, ifa, NULL, NULL);
+  freeifaddrs(ifa);
+}
+
 /* diff successive interface scans and retire vanished paths before additions */
 static void discover_multipath_interfaces(qlinq_vpn_runtime_t *rt) {
   if (!rt->cfg->multipath || !rt->transport)
@@ -868,6 +987,12 @@ static void discover_multipath_interfaces(qlinq_vpn_runtime_t *rt) {
     if (getifaddrs(&ifa) != 0 || !ifa)
       return;
 
+    struct sockaddr_storage primary_addr;
+    memset(&primary_addr, 0, sizeof(primary_addr));
+    char primary_ifname[IFNAMSIZ];
+    bool has_primary =
+        probe_primary_egress(rt, ifa, &primary_addr, primary_ifname);
+
     for (struct ifaddrs *it = ifa; it && curr_count < MAX_DISCOVERED_IFACES;
          it = it->ifa_next) {
       if (!it->ifa_addr || !it->ifa_name)
@@ -875,6 +1000,16 @@ static void discover_multipath_interfaces(qlinq_vpn_runtime_t *rt) {
 
       int fam = it->ifa_addr->sa_family;
       if (fam != AF_INET && fam != AF_INET6)
+        continue;
+
+      /* skip the interface already carried by the wildcard primary path */
+      if (has_primary && fam == primary_addr.ss_family &&
+          ((primary_ifname[0] && strcmp(it->ifa_name, primary_ifname) == 0) ||
+           transport_address_equal(it->ifa_addr,
+                                   (const struct sockaddr *)&primary_addr)))
+        continue;
+      if (discovered_contains_ifname_family(curr, curr_count, it->ifa_name,
+                                            (sa_family_t)fam))
         continue;
 
       char ip_str[64];
@@ -947,7 +1082,9 @@ static void on_transport_log(void *user_data, const transport_log_event_t *ev) {
 }
 
 static void note_tun_write_errno(qlinq_vpn_runtime_t *rt, int err) {
-  if (err == EBADF || err == ENODEV || err == EIO || err == EPIPE
+  /* EIO on Linux TUN means link is not IFF_UP yet; drop packet without failing
+   */
+  if (err == EBADF || err == ENODEV || err == EPIPE
 #ifdef EBADFD
       || err == EBADFD
 #endif
@@ -1475,6 +1612,12 @@ static void collect_stats_snapshot(qlinq_vpn_runtime_t *rt,
                    rt->default_ifname);
         else
           snprintf(dst->interface_name, sizeof(dst->interface_name), "primary");
+        if (!rt->is_loopback_peer && rt->primary_ip[0] &&
+            (strcmp(ps.local_address, "0.0.0.0") == 0 ||
+             strcmp(ps.local_address, "::") == 0)) {
+          snprintf(dst->local_address, sizeof(dst->local_address), "%s",
+                   rt->primary_ip);
+        }
       } else if (strcmp(ps.local_address, "127.0.0.1") == 0 ||
                  strcmp(ps.local_address, "::1") == 0) {
         snprintf(dst->interface_name, sizeof(dst->interface_name), "lo");
@@ -1844,6 +1987,10 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
                              : "DNS resolution failed");
       goto cleanup;
     }
+    rt->remote_addr = remote_ss;
+    rt->remote_addr_len = remote_ss.ss_family == AF_INET
+                              ? (socklen_t)sizeof(struct sockaddr_in)
+                              : (socklen_t)sizeof(struct sockaddr_in6);
     rt->is_loopback_peer =
         (strcmp(remote_ip, "127.0.0.1") == 0 || strcmp(remote_ip, "::1") == 0);
     if (session) {
@@ -2024,8 +2171,12 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
 
   (void)qlinq_vpn_os_default_ext_if(rt->default_ifname);
 
-  if (cfg->role == QLINQ_VPN_ROLE_CLIENT && cfg->multipath && !test_only)
-    discover_multipath_interfaces(rt);
+  if (cfg->role == QLINQ_VPN_ROLE_CLIENT && !test_only) {
+    if (cfg->multipath)
+      discover_multipath_interfaces(rt);
+    else
+      refresh_primary_egress_label(rt);
+  }
 
   uint64_t loop_start_ns = mono_ns();
   uint64_t last_stats_ns = loop_start_ns;
