@@ -13,7 +13,7 @@ struct ProfileEditView: View {
     @State private var localTunIP = ServerConfig.default.localTunIP
     @State private var remoteTunIP = ServerConfig.default.remoteTunIP
     @State private var mtu = String(ServerConfig.default.mtu)
-    @State private var deliveryMode: DeliveryMode = .fixedrate
+    @State private var deliveryMode: DeliveryMode = .reliable
     @State private var multipathEnabled = true
     @State private var dnsServers = "1.1.1.1, 8.8.8.8"
     @State private var showingKeyImport = false

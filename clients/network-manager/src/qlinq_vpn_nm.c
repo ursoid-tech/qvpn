@@ -33,8 +33,8 @@ static void usage(FILE *out, const char *prog) {
           "Profile options for 'add':\n"
           "  --port <1..65535>                             UDP port (default: "
           "4433)\n"
-          "  --mode <fixedrate|datagram|rateless|reliable> delivery mode "
-          "(default: fixedrate)\n"
+          "  --mode <reliable|fixedrate|datagram|rateless> delivery mode "
+          "(default: reliable)\n"
           "  --multipath <on|off>                          multipath toggle "
           "(default: on)\n"
           "  --uplinks <if1,if2>                           allowed uplink "
@@ -208,7 +208,7 @@ static int cmd_add(int argc, char **argv) {
   const char *keyfile_out = NULL;
   uint16_t port = QLINQ_VPN_DEFAULT_PORT;
   uint16_t mtu = QLINQ_VPN_DEFAULT_MTU;
-  qlinq_vpn_mode_t mode = QLINQ_VPN_MODE_FIXEDRATE;
+  qlinq_vpn_mode_t mode = QLINQ_VPN_MODE_RELIABLE;
   qlinq_vpn_cc_t cc = QLINQ_VPN_CC_BBR;
   qlinq_vpn_pq_t pq = QLINQ_VPN_PQ_CLASSICAL;
   bool multipath = true;

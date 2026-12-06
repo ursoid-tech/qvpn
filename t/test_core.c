@@ -407,6 +407,7 @@ static void test_tunnel_mode(qlinq_vpn_mode_t mode, uint16_t port) {
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  assert(srv_cfg.mode == QLINQ_VPN_MODE_RELIABLE);
   memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
   snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
   srv_cfg.port = port;
@@ -525,6 +526,7 @@ static void test_ios_bridge(uint16_t port) {
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  assert(srv_cfg.mode == QLINQ_VPN_MODE_RELIABLE);
   memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
   snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
   srv_cfg.port = port;
@@ -541,7 +543,7 @@ static void test_ios_bridge(uint16_t port) {
 
   char resolved[128] = {0};
   qlinq_vpn_ios_handle_t *ios = qlinq_vpn_ios_start(
-      "127.0.0.1", port, key, "fixedrate", false, 1380, on_ios_rx_packet,
+      "127.0.0.1", port, key, "reliable", false, 1380, on_ios_rx_packet,
       on_ios_state, &ios_ctx, err, sizeof(err));
   assert(ios != NULL);
   assert(qlinq_vpn_ios_wait_ready(ios, 5000, resolved, sizeof(resolved), err,
@@ -739,6 +741,7 @@ static void test_session_validation_and_cleanup(void) {
   qlinq_vpn_config_t cfg;
   char err[256] = {0};
   qlinq_vpn_config_init(&cfg, QLINQ_VPN_ROLE_CLIENT);
+  assert(cfg.mode == QLINQ_VPN_MODE_RELIABLE);
   cfg.configure_os_network = false;
 
   /* unprovisioned all-zero key must be rejected across entry points */
@@ -766,7 +769,7 @@ static void test_session_validation_and_cleanup(void) {
   memset(cfg.server_host, 0, sizeof(cfg.server_host));
   cfg.mode = (qlinq_vpn_mode_t)99;
   assert(!qlinq_vpn_session_start(&cfg, err, sizeof(err)));
-  cfg.mode = QLINQ_VPN_MODE_FIXEDRATE;
+  cfg.mode = QLINQ_VPN_MODE_RELIABLE;
 
   int tun_pipe[2];
   assert(pipe(tun_pipe) == 0);
@@ -797,6 +800,7 @@ static void test_delivery_mode_compatibility(uint16_t port) {
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  assert(srv_cfg.mode == QLINQ_VPN_MODE_RELIABLE);
   memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
   snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
   srv_cfg.port = port;
@@ -886,6 +890,7 @@ static void test_tun_fd_burst_retention(uint16_t port) {
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  assert(srv_cfg.mode == QLINQ_VPN_MODE_RELIABLE);
   memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
   snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
   srv_cfg.port = port;
@@ -979,6 +984,7 @@ static void test_multipath_handoff(uint16_t port) {
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  assert(srv_cfg.mode == QLINQ_VPN_MODE_RELIABLE);
   memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
   snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
   srv_cfg.port = port;
@@ -1064,6 +1070,7 @@ static void test_client_replacement_terminal(uint16_t port) {
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  assert(srv_cfg.mode == QLINQ_VPN_MODE_RELIABLE);
   memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
   snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
   srv_cfg.port = port;
@@ -1166,6 +1173,7 @@ static void test_permanent_tls_failure_no_retry(uint16_t port) {
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  assert(srv_cfg.mode == QLINQ_VPN_MODE_RELIABLE);
   memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
   snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
   srv_cfg.port = port;
@@ -1244,6 +1252,7 @@ static void test_spoofed_source_busy_and_detached_tun(uint16_t port) {
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  assert(srv_cfg.mode == QLINQ_VPN_MODE_RELIABLE);
   memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
   snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
   srv_cfg.port = port;
@@ -1478,6 +1487,7 @@ static void test_ipv6_resolution_and_tunnel(uint16_t port) {
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  assert(srv_cfg.mode == QLINQ_VPN_MODE_RELIABLE);
   memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
   snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "::1");
   srv_cfg.port = port;

@@ -27,8 +27,8 @@ static void usage(FILE *out, const char *prog) {
       "[tun|auto] [local_tun_ip|auto] [remote_tun_ip|auto] [gw_ip|auto]\n"
       "  %s [options] test <keyfile|base64> <server_host> [port|auto]\n\n"
       "Options:\n"
-      "  -M, --mode <fixedrate|datagram|rateless|reliable>  delivery mode "
-      "(default: fixedrate)\n"
+      "  -M, --mode <reliable|fixedrate|datagram|rateless>  delivery mode "
+      "(default: reliable)\n"
       "  -m, --mtu <1280..1500>                             tunnel MTU "
       "(default: 1380)\n"
       "  -p, --multipath                                    enable multipath "
@@ -228,7 +228,7 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  qlinq_vpn_mode_t opt_mode = QLINQ_VPN_MODE_FIXEDRATE;
+  qlinq_vpn_mode_t opt_mode = QLINQ_VPN_MODE_RELIABLE;
   qlinq_vpn_cc_t opt_cc = QLINQ_VPN_CC_BBR;
   qlinq_vpn_pq_t opt_pq = QLINQ_VPN_PQ_CLASSICAL;
   uint16_t opt_mtu = QLINQ_VPN_DEFAULT_MTU;

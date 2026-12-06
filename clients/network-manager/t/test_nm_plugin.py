@@ -141,6 +141,7 @@ def test_structured_profile_add(tmp, key_path, key_b64):
         settings = received[0]
         assert settings["connection"]["type"] == "vpn"
         assert settings["connection"]["autoconnect"] is False
+        assert settings["vpn"]["data"]["mode"] == "reliable"
         assert settings["vpn"]["data"]["dns"] == "1.1.1.1,2606:4700:4700::1111"
         assert settings["vpn"]["data"]["uplinks"] == "wlan0,wwan0"
         assert settings["vpn"]["secrets"]["key"] == key_b64
@@ -274,7 +275,7 @@ def test_dbus_plugin_lifecycle(tmp, key_path, key_b64):
             "'ipv4': {'never-default': <true>}, "
             "'ipv6': {'never-default': <false>}, "
             "'vpn': {'data': <{'remote': '127.0.0.1', 'port': '" + str(port) + "', "
-            "'mode': 'fixedrate', 'multipath': 'no', 'mtu': '1380', "
+            "'mode': 'reliable', 'multipath': 'no', 'mtu': '1380', "
             "'local-ip': '192.168.192.1', 'remote-ip': '192.168.192.254'}>, "
             "'secrets': <{'key': '" + key_b64 + "'}>}}"
         )

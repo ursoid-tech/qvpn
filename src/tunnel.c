@@ -112,7 +112,7 @@ void qlinq_vpn_config_init(qlinq_vpn_config_t *cfg, qlinq_vpn_role_t role) {
                                         cfg->remote_tun_ip6);
   snprintf(cfg->ext_if_or_gw, sizeof(cfg->ext_if_or_gw), "auto");
   cfg->mtu = QLINQ_VPN_DEFAULT_MTU;
-  cfg->mode = QLINQ_VPN_MODE_FIXEDRATE;
+  cfg->mode = QLINQ_VPN_MODE_RELIABLE;
   cfg->cc = QLINQ_VPN_CC_BBR;
   cfg->pq = QLINQ_VPN_PQ_CLASSICAL;
   cfg->multipath = true;
@@ -133,7 +133,7 @@ const char *qlinq_vpn_mode_name(qlinq_vpn_mode_t mode) {
   case QLINQ_VPN_MODE_RELIABLE:
     return "reliable";
   default:
-    return "fixedrate";
+    return "reliable";
   }
 }
 

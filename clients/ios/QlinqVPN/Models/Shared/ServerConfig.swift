@@ -1,10 +1,10 @@
 import Foundation
 
 enum DeliveryMode: String, Codable, CaseIterable, Identifiable {
+    case reliable
     case fixedrate
     case datagram
     case rateless
-    case reliable
 
     var id: String { rawValue }
 
@@ -34,7 +34,7 @@ struct ServerConfig: Codable {
         localTunIP: "192.168.192.1",
         remoteTunIP: "192.168.192.254",
         mtu: 1380,
-        deliveryMode: .fixedrate,
+        deliveryMode: .reliable,
         multipathEnabled: true,
         dnsServers: ["1.1.1.1", "8.8.8.8"]
     )

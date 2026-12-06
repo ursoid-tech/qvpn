@@ -35,12 +35,12 @@ object Prefs {
     const val DEFAULT_MTU = "1380"
     const val DEFAULT_DNS = "1.1.1.1, 8.8.8.8"
     const val DEFAULT_LOCAL_IP = "192.168.192.1"
-    const val DEFAULT_DELIVERY = "fixedrate"
+    const val DEFAULT_DELIVERY = "reliable"
 
     const val ROUTE_GLOBAL = "global"
     const val ROUTE_WHITELIST = "whitelist"
 
-    val DELIVERY_MODES = listOf("fixedrate", "datagram", "rateless", "reliable")
+    val DELIVERY_MODES = listOf("reliable", "fixedrate", "datagram", "rateless")
 
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
