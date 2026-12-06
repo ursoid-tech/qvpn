@@ -53,6 +53,7 @@ typedef struct {
   struct sockaddr_storage local;
   socklen_t local_len;
   uint32_t ifindex;
+  transport_udp_gro_t *gro;
 } qlinq_vpn_udp_slot_t;
 
 struct qlinq_vpn_session {
@@ -544,12 +545,15 @@ static bool host_open(void *ctx, transport_drive_path_t *path) {
     return false;
   }
 
+  transport_udp_gro_t *gro = transport_udp_gro_create(fd);
+
   rt->sockets[rt->socket_count++] = (qlinq_vpn_udp_slot_t){
       .id = path->id,
       .fd = fd,
       .local = path->local,
       .local_len = path->local_len,
       .ifindex = path->interface_index,
+      .gro = gro,
   };
   return true;
 }
@@ -558,6 +562,7 @@ static void host_close(void *ctx, const transport_drive_path_t *path) {
   qlinq_vpn_runtime_t *rt = ctx;
   for (size_t i = 0; i < rt->socket_count; i++) {
     if (rt->sockets[i].id == path->id) {
+      transport_udp_gro_destroy(rt->sockets[i].gro);
       close(rt->sockets[i].fd);
       memmove(&rt->sockets[i], &rt->sockets[i + 1],
               (rt->socket_count - i - 1) * sizeof(rt->sockets[0]));
@@ -1087,6 +1092,26 @@ static bool server_source_allowed(const qlinq_vpn_runtime_t *rt,
   return false;
 }
 
+/* clamp TCP MSS to fit a single QUIC datagram symbol without splitting */
+static uint16_t effective_tcp_mss_mtu(const qlinq_vpn_runtime_t *rt) {
+  uint16_t mtu = rt->cfg->mtu;
+  if (rt->cfg->mode == QLINQ_VPN_MODE_RELIABLE || !rt->transport)
+    return mtu;
+  size_t sym = transport_get_datagram_symbol_size(rt->transport);
+  if (sym == 0)
+    return mtu;
+  size_t overhead = (rt->cfg->mode == QLINQ_VPN_MODE_FIXEDRATE ||
+                     rt->cfg->mode == QLINQ_VPN_MODE_RATELESS)
+                        ? 2U
+                        : 0U;
+  if (sym > overhead + 128U) {
+    size_t fit = sym - overhead;
+    if (fit < mtu)
+      mtu = (uint16_t)fit;
+  }
+  return mtu;
+}
+
 static void deliver_inner_packet(qlinq_vpn_runtime_t *rt, const uint8_t *raw,
                                  size_t raw_len) {
   if (!raw || raw_len == 0 || raw_len > QLINQ_VPN_MAX_PACKET_SIZE) {
@@ -1105,7 +1130,7 @@ static void deliver_inner_packet(qlinq_vpn_runtime_t *rt, const uint8_t *raw,
     rt->dropped_packets++;
     return;
   }
-  qlinq_vpn_clamp_tcp_mss(pkt, ip_len, rt->cfg->mtu);
+  qlinq_vpn_clamp_tcp_mss(pkt, ip_len, effective_tcp_mss_mtu(rt));
 
   if (rt->tun_fd >= 0) {
     flush_tun_tx_ring(rt);
@@ -1419,7 +1444,7 @@ static bool send_inner_packet(qlinq_vpn_runtime_t *rt, uint8_t *pkt,
     rt->dropped_packets++;
     return true;
   }
-  qlinq_vpn_clamp_tcp_mss(pkt, ip_len, rt->cfg->mtu);
+  qlinq_vpn_clamp_tcp_mss(pkt, ip_len, effective_tcp_mss_mtu(rt));
 
   moq_object_t obj = {
       .track_id = rt->track,
@@ -1445,60 +1470,88 @@ static bool send_inner_packet(qlinq_vpn_runtime_t *rt, uint8_t *pkt,
   return true;
 }
 
+static bool udp_slot_still_open(const qlinq_vpn_runtime_t *rt,
+                                const qlinq_vpn_udp_slot_t *slot) {
+  for (size_t i = 0; i < rt->socket_count; i++) {
+    if (rt->sockets[i].id == slot->id && rt->sockets[i].fd == slot->fd)
+      return true;
+  }
+  return false;
+}
+
+static void normalize_udp_dst(struct sockaddr_storage *dst,
+                              const qlinq_vpn_udp_slot_t *slot) {
+  if (dst->ss_family == AF_UNSPEC)
+    *dst = slot->local;
+  else if (dst->ss_family == AF_INET)
+    ((struct sockaddr_in *)dst)->sin_port =
+        ((const struct sockaddr_in *)&slot->local)->sin_port;
+  else if (dst->ss_family == AF_INET6)
+    ((struct sockaddr_in6 *)dst)->sin6_port =
+        ((const struct sockaddr_in6 *)&slot->local)->sin6_port;
+}
+
 static void drain_udp_socket(qlinq_vpn_runtime_t *rt, size_t slot_idx) {
   /* snapshot slot in case callbacks mutate socket array */
   qlinq_vpn_udp_slot_t saved_slot = rt->sockets[slot_idx];
   const qlinq_vpn_udp_slot_t *slot = &saved_slot;
-  uint8_t buf[2048];
-  uint8_t cmsg[128];
 
-  for (unsigned iter = 0; iter < 64U; iter++) {
-    bool still_open = false;
-    for (size_t i = 0; i < rt->socket_count; i++) {
-      if (rt->sockets[i].id == slot->id && rt->sockets[i].fd == slot->fd) {
-        still_open = true;
+  if (slot->gro) {
+    transport_udp_view_t views[TRANSPORT_UDP_RECEIVE_BATCH];
+    for (unsigned batch = 0; batch < 4U; batch++) {
+      if (!udp_slot_still_open(rt, slot))
         break;
+      bool more = false;
+      ssize_t count = transport_udp_gro_receive(
+          slot->gro, slot->fd, views, TRANSPORT_UDP_RECEIVE_BATCH, &more);
+      if (count <= 0)
+        break;
+      (void)transport_drive_time(rt->transport, mono_ns());
+      for (ssize_t i = 0; i < count; i++) {
+        if (!udp_slot_still_open(rt, slot))
+          return;
+        if (views[i].dropped || views[i].truncated) {
+          rt->dropped_packets++;
+          continue;
+        }
+        struct sockaddr_storage dst = views[i].destination;
+        normalize_udp_dst(&dst, slot);
+        uint32_t ifidx = views[i].ifindex ? views[i].ifindex : slot->ifindex;
+        (void)transport_drive_receive(rt->transport, slot->id, views[i].data,
+                                      views[i].size, &views[i].source, &dst,
+                                      ifidx, views[i].ecn);
       }
+      if (!more)
+        break;
     }
-    if (!still_open)
-      break;
-    struct sockaddr_storage src;
-    struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
-    struct msghdr msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.msg_name = &src;
-    msg.msg_namelen = sizeof(src);
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg;
-    msg.msg_controllen = sizeof(cmsg);
+    return;
+  }
 
-    ssize_t n = recvmsg(slot->fd, &msg, 0);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
+  transport_udp_datagram_t dgrams[TRANSPORT_UDP_RECEIVE_BATCH];
+  for (unsigned batch = 0; batch < 4U; batch++) {
+    if (!udp_slot_still_open(rt, slot))
       break;
-    }
-    if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
-      rt->dropped_packets++;
-      continue;
-    }
-    struct sockaddr_storage dst;
-    uint32_t ifidx = 0;
-    transport_udp_message_pktinfo(&msg, &dst, &ifidx);
-    if (dst.ss_family == AF_UNSPEC)
-      dst = slot->local;
-    else if (dst.ss_family == AF_INET)
-      ((struct sockaddr_in *)&dst)->sin_port =
-          ((struct sockaddr_in *)&slot->local)->sin_port;
-    else if (dst.ss_family == AF_INET6)
-      ((struct sockaddr_in6 *)&dst)->sin6_port =
-          ((struct sockaddr_in6 *)&slot->local)->sin6_port;
-
-    uint8_t ecn = transport_udp_message_ecn(&msg);
+    ssize_t count = transport_udp_receive_batch(slot->fd, dgrams,
+                                                TRANSPORT_UDP_RECEIVE_BATCH);
+    if (count <= 0)
+      break;
     (void)transport_drive_time(rt->transport, mono_ns());
-    (void)transport_drive_receive(rt->transport, slot->id, buf, (size_t)n, &src,
-                                  &dst, ifidx ? ifidx : slot->ifindex, ecn);
+    for (ssize_t i = 0; i < count; i++) {
+      if (!udp_slot_still_open(rt, slot))
+        return;
+      if (dgrams[i].truncated) {
+        rt->dropped_packets++;
+        continue;
+      }
+      struct sockaddr_storage dst = dgrams[i].destination;
+      normalize_udp_dst(&dst, slot);
+      uint32_t ifidx = dgrams[i].ifindex ? dgrams[i].ifindex : slot->ifindex;
+      (void)transport_drive_receive(rt->transport, slot->id, dgrams[i].data,
+                                    dgrams[i].size, &dgrams[i].source, &dst,
+                                    ifidx, dgrams[i].ecn);
+    }
+    if ((size_t)count < TRANSPORT_UDP_RECEIVE_BATCH)
+      break;
   }
 }
 
@@ -2099,6 +2152,8 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
       .drive_host = &dhost,
   };
   tcfg.ep.limits.max_udp_payload_bytes = 1472;
+  tcfg.ep.limits.max_egress_packets_per_socket = 2048U;
+  tcfg.ep.limits.max_egress_bytes_per_socket = 4U * 1024U * 1024U;
   if (enable_mp) {
     for (size_t i = 0; i < uplink_n; i++)
       tcfg.ep.path_interface_names[i] = uplink_ptrs[i];
@@ -2263,24 +2318,31 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     } else {
       timeout_ms = 50;
     }
-    if (rt->tun_pending_len > 0 && timeout_ms > 5)
-      timeout_ms = 5;
+    if (rt->tun_pending_len > 0 && timeout_ms > 1)
+      timeout_ms = 1;
+    for (size_t i = 0; i < rt->socket_count; i++) {
+      if (rt->sockets[i].gro && transport_udp_gro_pending(rt->sockets[i].gro)) {
+        timeout_ms = 0;
+        break;
+      }
+    }
 
     int prc = poll(pfds, (nfds_t)nfds, timeout_ms);
+    for (size_t i = 0; i < polled_socket_count; i++) {
+      bool readable = prc > 0 && (pfds[i].revents & POLLIN);
+      for (size_t j = 0; j < rt->socket_count; j++) {
+        if (rt->sockets[j].id == polled_ids[i]) {
+          if (readable || (rt->sockets[j].gro &&
+                           transport_udp_gro_pending(rt->sockets[j].gro)))
+            drain_udp_socket(rt, j);
+          break;
+        }
+      }
+    }
     if (prc > 0) {
       if (wake_pfd_idx >= 0 && (pfds[wake_pfd_idx].revents & POLLIN)) {
         uint8_t tmp[64];
         while (read(session->wake_fds[0], tmp, sizeof(tmp)) > 0) {
-        }
-      }
-      for (size_t i = 0; i < polled_socket_count; i++) {
-        if (pfds[i].revents & POLLIN) {
-          for (size_t j = 0; j < rt->socket_count; j++) {
-            if (rt->sockets[j].id == polled_ids[i]) {
-              drain_udp_socket(rt, j);
-              break;
-            }
-          }
         }
       }
       check_client_closing_error(rt);
@@ -2293,7 +2355,7 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
         if ((trev & POLLIN) && !rt->tun_failed) {
           bool sent_tun = false;
           uint8_t pkt[QLINQ_VPN_MAX_PACKET_SIZE];
-          for (unsigned b = 0; b < 32U && rt->tun_pending_len == 0; b++) {
+          for (unsigned b = 0; b < 64U && rt->tun_pending_len == 0; b++) {
             if (!transport_is_track_ready(rt->transport, &rt->track))
               break;
             ssize_t n = qlinq_vpn_os_tun_read(rt->tun_fd, pkt, sizeof(pkt));

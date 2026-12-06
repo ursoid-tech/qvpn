@@ -462,14 +462,24 @@ static void test_tunnel_mode(qlinq_vpn_mode_t mode, uint16_t port) {
   assert(qlinq_vpn_session_inject_packet(cli, syn_pkt, syn_len));
   assert(box_wait_count(&srv_rx, 1, 3000));
   assert(srv_rx.last_len == 44);
-  assert(((srv_rx.last_pkt[42] << 8) | srv_rx.last_pkt[43]) == 1340);
+  uint16_t srv_mss =
+      (uint16_t)((srv_rx.last_pkt[42] << 8) | srv_rx.last_pkt[43]);
+  if (mode == QLINQ_VPN_MODE_RELIABLE)
+    assert(srv_mss == 1340);
+  else
+    assert(srv_mss >= 1000 && srv_mss <= 1340);
 
   uint8_t reply_pkt[64];
   size_t reply_len = build_ipv4_tcp_syn(reply_pkt, 1420);
   assert(qlinq_vpn_session_inject_packet(srv, reply_pkt, reply_len));
   assert(box_wait_count(&cli_rx, 1, 3000));
   assert(cli_rx.last_len == 44);
-  assert(((cli_rx.last_pkt[42] << 8) | cli_rx.last_pkt[43]) == 1340);
+  uint16_t cli_mss =
+      (uint16_t)((cli_rx.last_pkt[42] << 8) | cli_rx.last_pkt[43]);
+  if (mode == QLINQ_VPN_MODE_RELIABLE)
+    assert(cli_mss == 1340);
+  else
+    assert(cli_mss >= 1000 && cli_mss <= 1340);
 
   qlinq_vpn_stats_t st;
   /* allow periodic stats sync to capture wire byte counters */
