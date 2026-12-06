@@ -60,8 +60,8 @@ set(NANORQ_SRCS
   ${QLINQ_DIR}/deps/nanorq/lib/tuple.c
   ${QLINQ_DIR}/deps/nanorq/lib/uvec.c
   ${QLINQ_DIR}/deps/nanors/rs.c
-  ${QLINQ_DIR}/deps/nanors/deps/obl/oblas_common.c
-  ${QLINQ_DIR}/deps/nanors/deps/obl/oblas_lite.c
+  ${QLINQ_DIR}/deps/nanorq/deps/obl/oblas_common.c
+  ${QLINQ_DIR}/deps/nanorq/deps/obl/oblas_lite.c
 )
 
 set(QLINQ_ENGINE_SRCS
@@ -90,7 +90,6 @@ set(QLINQ_ENGINE_SRCS
   ${QLINQ_DIR}/src/common/transport_wire.c
   ${QLINQ_DIR}/src/common/transport_drive.c
   ${QLINQ_DIR}/src/common/transport_quicly.c
-  ${QLINQ_DIR}/src/common/transport_time.c
   ${QLINQ_DIR}/src/common/transport_udp.c
   ${QLINQ_DIR}/src/common/fec.c
 )
@@ -124,7 +123,7 @@ foreach(tgt qlinq_deps qlinq_vpn)
     ${QLINQ_VPN_ROOT}/src
     ${QLINQ_DIR}/src/common
     ${QLINQ_DIR}/deps/nanors
-    ${QLINQ_DIR}/deps/nanors/deps/obl
+    ${QLINQ_DIR}/deps/nanorq/deps/obl
     ${QLINQ_DIR}/deps/nanorq/include
     ${QLINQ_DIR}/deps/nanorq/deps
     ${QLINQ_DIR}/deps/quicly/include

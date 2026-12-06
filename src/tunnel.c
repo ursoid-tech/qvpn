@@ -767,7 +767,7 @@ void qlinq_vpn_test_set_ifaces(const qlinq_vpn_test_iface_t *ifaces,
 }
 
 static bool iface_filter_cb(void *user_data,
-                            const transport_interface_info_t *iface) {
+                            const qlinq_interface_info_t *iface) {
   qlinq_vpn_runtime_t *rt = user_data;
   if (!rt || !iface)
     return false;
@@ -1034,11 +1034,11 @@ static void discover_multipath_interfaces(qlinq_vpn_runtime_t *rt) {
     memcpy(rt->discovered, curr, curr_count * sizeof(curr[0]));
 }
 
-static void on_transport_log(void *user_data, const transport_log_event_t *ev) {
+static void on_transport_log(void *user_data, const qlinq_log_event_t *ev) {
   qlinq_vpn_runtime_t *rt = user_data;
-  if (!ev || ev->level < TRANSPORT_LOG_WARNING)
+  if (!ev || ev->level < QLINQ_LOG_WARNING)
     return;
-  emit_log(rt, ev->level == TRANSPORT_LOG_ERROR ? 2 : 1, "[%s] %s",
+  emit_log(rt, ev->level == QLINQ_LOG_ERROR ? 2 : 1, "[%s] %s",
            ev->component ? ev->component : "qlinq",
            ev->message ? ev->message : "");
 }
@@ -1188,20 +1188,21 @@ static void fail_client_session(qlinq_vpn_runtime_t *rt, const char *reason) {
 
 static bool classify_fatal_client_close(const transport_disconnect_t *info,
                                         const char **msg_out) {
-  bool replaced = info->application_error &&
-                  info->error_code == QLINQ_VPN_APP_ERROR_CODE_REPLACED;
-  bool fatal_crypto = !info->application_error && info->quic_error &&
-                      info->error_code >= 0x100U && info->error_code <= 0x1ffU;
+  const qlinq_disconnect_t *d = &info->info;
+  bool replaced = d->application_error &&
+                  d->error_code == QLINQ_VPN_APP_ERROR_CODE_REPLACED;
+  bool fatal_crypto = !d->application_error && info->quic_error &&
+                      d->error_code >= 0x100U && d->error_code <= 0x1ffU;
   bool fatal_app =
-      replaced || (info->application_error &&
-                   (info->error_code == 0x101U || info->error_code == 0x103U ||
-                    (info->error_code == 0x100U && info->reason &&
-                     strstr(info->reason, "delivery mode") != NULL)));
+      replaced || (d->application_error &&
+                   (d->error_code == 0x101U || d->error_code == 0x103U ||
+                    (d->error_code == 0x100U && d->reason &&
+                     strstr(d->reason, "delivery mode") != NULL)));
   if (!fatal_crypto && !fatal_app)
     return false;
   if (msg_out) {
     *msg_out = replaced ? "session replaced by newer client"
-               : (info->reason && info->reason[0]) ? info->reason
+               : (d->reason && d->reason[0]) ? d->reason
                : fatal_crypto ? "TLS certificate or handshake rejected"
                               : "authentication failed";
   }
@@ -1398,8 +1399,8 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
         fail_client_session(rt, msg);
       } else if (was_active && !rt->test_only) {
         update_state(rt, QLINQ_VPN_STATE_RECONNECTING,
-                     ev->disconnect.reason && ev->disconnect.reason[0]
-                         ? ev->disconnect.reason
+                     ev->disconnect.info.reason && ev->disconnect.info.reason[0]
+                         ? ev->disconnect.info.reason
                          : "reconnecting");
       }
     }
@@ -1429,16 +1430,16 @@ static bool send_inner_packet(qlinq_vpn_runtime_t *rt, uint8_t *pkt,
       .is_keyframe = true,
       .priority = 1,
   };
-  transport_publish_result_t res = transport_publish_ex(rt->transport, &obj);
-  if (res == TRANSPORT_PUBLISH_BACKPRESSURE)
+  qlinq_send_result_t res = transport_publish_ex(rt->transport, &obj);
+  if (res == QLINQ_SEND_WOULD_BLOCK)
     return false;
   rt->next_group++;
   rt->next_seq++;
-  if (res == TRANSPORT_PUBLISH_DELIVERED || res == TRANSPORT_PUBLISH_BUFFERED ||
-      res == TRANSPORT_PUBLISH_PARTIAL) {
+  if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED ||
+      res == QLINQ_SEND_PARTIAL) {
     rt->tx_packets++;
     rt->tx_bytes += ip_len;
-  } else if (res != TRANSPORT_PUBLISH_NO_RECIPIENTS) {
+  } else if (res != QLINQ_SEND_NO_SUBSCRIBERS) {
     rt->dropped_packets++;
   }
   return true;
@@ -1501,20 +1502,19 @@ static void drain_udp_socket(qlinq_vpn_runtime_t *rt, size_t slot_idx) {
   }
 }
 
-static qlinq_vpn_path_state_t
-map_path_lifecycle(transport_path_lifecycle_t lc) {
+static qlinq_vpn_path_state_t map_path_lifecycle(qlinq_path_state_t lc) {
   switch (lc) {
-  case TRANSPORT_PATH_DISCOVERED:
+  case QLINQ_PATH_DISCOVERED:
     return QLINQ_VPN_PATH_DISCOVERED;
-  case TRANSPORT_PATH_OPENING:
+  case QLINQ_PATH_OPENING:
     return QLINQ_VPN_PATH_OPENING;
-  case TRANSPORT_PATH_VALIDATING:
+  case QLINQ_PATH_VALIDATING:
     return QLINQ_VPN_PATH_VALIDATING;
-  case TRANSPORT_PATH_ACTIVE:
+  case QLINQ_PATH_ACTIVE:
     return QLINQ_VPN_PATH_ACTIVE;
-  case TRANSPORT_PATH_DRAINING:
+  case QLINQ_PATH_DRAINING:
     return QLINQ_VPN_PATH_DRAINING;
-  case TRANSPORT_PATH_FAILED:
+  case QLINQ_PATH_FAILED:
     return QLINQ_VPN_PATH_FAILED;
   default:
     return QLINQ_VPN_PATH_NONE;
@@ -1539,7 +1539,7 @@ static void collect_stats_snapshot(qlinq_vpn_runtime_t *rt,
       if (!transport_get_path_stats(rt->transport, i, &ps))
         continue;
       qlinq_vpn_path_stats_t *dst = &out->paths[path_count++];
-      dst->state = map_path_lifecycle(ps.lifecycle);
+      dst->state = map_path_lifecycle(ps.state);
       snprintf(dst->local_address, sizeof(dst->local_address), "%s",
                ps.local_address);
 
@@ -1568,17 +1568,18 @@ static void collect_stats_snapshot(qlinq_vpn_runtime_t *rt,
 
       dst->tx_bytes = ps.bytes_sent;
       dst->rx_bytes = ps.bytes_received;
-      dst->packets_sent = ps.sent;
-      dst->packets_acked = ps.acked;
-      dst->packets_lost = ps.lost;
-      dst->rtt_ms = ps.rtt;
-      dst->cwnd_bytes = ps.cwnd;
+      dst->packets_sent = ps.packets_sent;
+      dst->packets_acked = ps.packets_acked;
+      dst->packets_lost = ps.packets_lost;
+      dst->rtt_ms = ps.smoothed_rtt_ms;
+      dst->cwnd_bytes = ps.congestion_window_bytes;
       dst->bytes_in_flight = ps.bytes_in_flight;
 
-      if (ps.lifecycle == TRANSPORT_PATH_ACTIVE) {
+      if (ps.state == QLINQ_PATH_ACTIVE) {
         active_paths++;
-        if (ps.rtt > 0 && (min_rtt == 0 || ps.rtt < min_rtt))
-          min_rtt = ps.rtt;
+        if (ps.smoothed_rtt_ms > 0 &&
+            (min_rtt == 0 || ps.smoothed_rtt_ms < min_rtt))
+          min_rtt = ps.smoothed_rtt_ms;
       }
     }
   }
@@ -1587,11 +1588,11 @@ static void collect_stats_snapshot(qlinq_vpn_runtime_t *rt,
   out->tx_bytes = rt->tx_bytes;
   out->rx_packets = rt->rx_packets;
   out->rx_bytes = rt->rx_bytes;
-  out->dropped_packets = rt->dropped_packets + ts.egress_packets_dropped;
-  out->fec_recovered = ts.fec_objects_recovered;
-  out->fec_decoded = ts.fec_objects_decoded;
-  out->fec_lost = ts.fec_objects_lost;
-  out->reconnects = ts.reconnect_attempts;
+  out->dropped_packets = rt->dropped_packets + ts.ep.egress_packets_dropped;
+  out->fec_recovered = ts.ep.fec_objects_recovered;
+  out->fec_decoded = ts.ep.fec_objects_decoded;
+  out->fec_lost = ts.ep.fec_objects_lost;
+  out->reconnects = ts.ep.reconnect_attempts;
   out->rtt_ms = min_rtt;
   out->active_paths = active_paths;
   out->path_count = path_count;
@@ -2022,21 +2023,21 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
       .random_bytes = host_rand,
   };
 
-  unsigned cc_val = TRANSPORT_CC_BBR;
-  unsigned pacing_val = TRANSPORT_PACING_ENABLED;
+  qlinq_congestion_control_t cc_val = QLINQ_CC_BBR;
+  qlinq_pacing_t pacing_val = QLINQ_PACING_ENABLED;
   switch (cfg->cc) {
   case QLINQ_VPN_CC_CUBIC:
-    cc_val = TRANSPORT_CC_CUBIC;
+    cc_val = QLINQ_CC_CUBIC;
     break;
   case QLINQ_VPN_CC_RENO:
-    cc_val = TRANSPORT_CC_RENO;
+    cc_val = QLINQ_CC_RENO;
     break;
   case QLINQ_VPN_CC_PICO:
-    cc_val = TRANSPORT_CC_PICO;
+    cc_val = QLINQ_CC_PICO;
     break;
   case QLINQ_VPN_CC_BBR:
   default:
-    cc_val = TRANSPORT_CC_BBR;
+    cc_val = QLINQ_CC_BBR;
     break;
   }
 
@@ -2055,46 +2056,58 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
 
   bool enable_mp = cfg->multipath && !test_only;
   transport_config_t tcfg = {
-      .bind_hosts = {bind_host},
-      .num_bind_hosts = 1,
-      .port = cfg->port,
-      .quic_idle_timeout_ms = 30000,
-      .path_probe_interval_ms = 5000,
-      .fec_assembler_timeout_ms = 250,
-      .verify_peer = true,
-      .tls_group_policy = tls_policy,
-      .certificate_pem = {rt->creds.cert_pem, rt->creds.cert_pem_len},
-      .private_key_pem = {rt->creds.key_pem, rt->creds.key_pem_len},
-      .trust_store_pem = {rt->creds.ca_cert_pem, rt->creds.ca_cert_pem_len},
-      .peer_spki_sha256 = {rt->creds.expected_peer_spki_sha256,
+      .ep =
+          {
+              .bind_addresses = {bind_host},
+              .bind_address_count = 1,
+              .port = cfg->port,
+              .idle_timeout_ms = 30000,
+              .path_probe_interval_ms = 5000,
+              .receive_object_timeout_ms = 250,
+              .reconnect_enabled =
+                  (cfg->role == QLINQ_VPN_ROLE_CLIENT && !test_only),
+              .reconnect_initial_delay_ms = 250,
+              .reconnect_max_delay_ms = 10000,
+              .security =
+                  {
+                      .verify_peer = true,
+                      .tls_group_policy = tls_policy,
+                      .certificate_pem = {rt->creds.cert_pem,
+                                          rt->creds.cert_pem_len},
+                      .private_key_pem = {rt->creds.key_pem,
+                                          rt->creds.key_pem_len},
+                      .trust_store_pem = {rt->creds.ca_cert_pem,
+                                          rt->creds.ca_cert_pem_len},
+                      .peer_spki_sha256 =
+                          {rt->creds.expected_peer_spki_sha256,
                            sizeof(rt->creds.expected_peer_spki_sha256)},
-      .tls_server_name =
-          cfg->role == QLINQ_VPN_ROLE_CLIENT ? QLINQ_VPN_TLS_SERVER_NAME : NULL,
+                      .tls_server_name = cfg->role == QLINQ_VPN_ROLE_CLIENT
+                                             ? QLINQ_VPN_TLS_SERVER_NAME
+                                             : NULL,
+                  },
+              .repair_mode = QLINQ_REPAIR_AUTO,
+              .congestion_control = cc_val,
+              .pacing = pacing_val,
+              .multihome = enable_mp,
+          },
       .callback = on_transport_event,
       .user_data = rt,
       .log_callback = on_transport_log,
       .log_user_data = rt,
-      .reconnect_enabled = (cfg->role == QLINQ_VPN_ROLE_CLIENT && !test_only),
-      .reconnect_initial_delay_ms = 250,
-      .reconnect_max_delay_ms = 10000,
-      .repair_mode = TRANSPORT_REPAIR_MODE_AUTO,
-      .congestion_control = cc_val,
-      .pacing = pacing_val,
-      .multihome = enable_mp,
       .interface_callback = enable_mp ? iface_filter_cb : NULL,
       .interface_user_data = enable_mp ? rt : NULL,
       .drive_host = &dhost,
   };
-  tcfg.limits.max_udp_payload_size = 1472;
+  tcfg.ep.limits.max_udp_payload_bytes = 1472;
   if (enable_mp) {
     for (size_t i = 0; i < uplink_n; i++)
-      tcfg.path_interface_names[i] = uplink_ptrs[i];
-    tcfg.num_path_interface_names = uplink_n;
+      tcfg.ep.path_interface_names[i] = uplink_ptrs[i];
+    tcfg.ep.path_interface_count = uplink_n;
   }
 
   if (cfg->role == QLINQ_VPN_ROLE_CLIENT) {
-    tcfg.remote_hosts[0] = remote_ip;
-    tcfg.num_remote_hosts = 1;
+    tcfg.ep.remote_addresses[0] = remote_ip;
+    tcfg.ep.remote_address_count = 1;
   }
 
   rt->transport = transport_drive_create(&tcfg);

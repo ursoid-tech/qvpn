@@ -26,7 +26,7 @@ CFLAGS_COMMON := -Wall -Wextra -Wvla -std=c11 -g -D_GNU_SOURCE -D_DEFAULT_SOURCE
 DEPFLAGS := -MD -MP
 SANITIZER_FLAGS := -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=pointer-overflow
 INCLUDES := -Iinclude -Isrc -I$(QLINQ_DIR)/src/common \
-            -I$(QLINQ_DIR)/deps/nanors -I$(QLINQ_DIR)/deps/nanors/deps/obl \
+            -I$(QLINQ_DIR)/deps/nanors -I$(QLINQ_DIR)/deps/nanorq/deps/obl \
             -I$(QLINQ_DIR)/deps/nanorq/include -I$(QLINQ_DIR)/deps/nanorq/deps \
             -isystem $(QLINQ_DIR)/deps/quicly/include \
             -isystem $(QLINQ_DIR)/deps/quicly/deps/picotls/include \
