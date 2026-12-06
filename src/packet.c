@@ -48,6 +48,28 @@ size_t qlinq_vpn_ip_packet_len(const uint8_t *pkt, size_t len) {
   return 0;
 }
 
+/* classify unfragmented UDP and ICMP packets onto the datagram lane */
+qlinq_vpn_pkt_class_t qlinq_vpn_classify_packet(const uint8_t *pkt,
+                                                size_t len) {
+  int v = qlinq_vpn_ip_packet_version(pkt, len);
+  if (v == 4) {
+    uint16_t frag = (uint16_t)((pkt[6] << 8) | pkt[7]);
+    if ((frag & 0x3fffU) != 0)
+      return QLINQ_VPN_PKT_STREAM;
+    uint8_t proto = pkt[9];
+    if (proto == 17U || proto == 1U)
+      return QLINQ_VPN_PKT_DATAGRAM;
+    return QLINQ_VPN_PKT_STREAM;
+  }
+  if (v == 6) {
+    uint8_t next_hdr = pkt[6];
+    if (next_hdr == 17U || next_hdr == 58U)
+      return QLINQ_VPN_PKT_DATAGRAM;
+    return QLINQ_VPN_PKT_STREAM;
+  }
+  return QLINQ_VPN_PKT_STREAM;
+}
+
 static void update_tcp_csum_16(uint8_t csum[2], uint16_t old_val,
                                uint16_t new_val) {
   uint32_t sum = (uint32_t)((csum[0] << 8) | csum[1]);

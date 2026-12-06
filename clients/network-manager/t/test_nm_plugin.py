@@ -57,6 +57,18 @@ def test_cli_keyfile_export(tmp):
     assert cp["vpn"]["uplinks"] == "wlan0,wwan0"
     assert cp["ipv4"]["never-default"] == "true"
     assert len(cp["vpn-secrets"]["key"]) == 44
+
+    auto_kf = os.path.join(tmp, "auto.nmconnection")
+    subprocess.check_call([
+        QLINQ_VPN_NM_BIN, "add", "beta",
+        "--server", "203.0.113.10",
+        "--key", key_path,
+        "--mode", "auto",
+        "--write-keyfile", auto_kf,
+    ])
+    cp_auto = configparser.ConfigParser(interpolation=None)
+    cp_auto.read(auto_kf)
+    assert cp_auto["vpn"]["mode"] == "auto"
     print("ok 1 - qlinq-vpn-nm genkey and .nmconnection keyfile export")
     return key_path, cp["vpn-secrets"]["key"]
 

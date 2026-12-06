@@ -33,7 +33,7 @@ static void usage(FILE *out, const char *prog) {
           "Profile options for 'add':\n"
           "  --port <1..65535>                             UDP port (default: "
           "4433)\n"
-          "  --mode <reliable|fixedrate|datagram|rateless> delivery mode "
+          "  --mode <reliable|auto|fixedrate|datagram|rateless> delivery mode "
           "(default: reliable)\n"
           "  --multipath <on|off>                          multipath toggle "
           "(default: on)\n"

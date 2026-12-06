@@ -40,7 +40,7 @@ object Prefs {
     const val ROUTE_GLOBAL = "global"
     const val ROUTE_WHITELIST = "whitelist"
 
-    val DELIVERY_MODES = listOf("reliable", "fixedrate", "datagram", "rateless")
+    val DELIVERY_MODES = listOf("reliable", "auto", "fixedrate", "datagram", "rateless")
 
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)

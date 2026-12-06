@@ -2,6 +2,7 @@ import Foundation
 
 enum DeliveryMode: String, Codable, CaseIterable, Identifiable {
     case reliable
+    case auto
     case fixedrate
     case datagram
     case rateless
@@ -10,10 +11,11 @@ enum DeliveryMode: String, Codable, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
+        case .reliable: return "Reliable"
+        case .auto: return "Auto"
         case .fixedrate: return "Fixed-Rate FEC"
         case .datagram: return "Datagram"
         case .rateless: return "Rateless FEC"
-        case .reliable: return "Reliable"
         }
     }
 }

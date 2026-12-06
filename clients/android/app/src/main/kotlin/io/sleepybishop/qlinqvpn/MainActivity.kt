@@ -420,10 +420,11 @@ fun MainScreen() {
             Text("qlinq Delivery Mode", style = MaterialTheme.typography.labelLarge)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val labels = mapOf(
+                    "reliable" to "Reliable",
+                    "auto" to "Auto",
                     "fixedrate" to "Fixed-Rate FEC",
                     "datagram" to "Datagram",
                     "rateless" to "Rateless FEC",
-                    "reliable" to "Reliable",
                 )
                 for (m in Prefs.DELIVERY_MODES) {
                     FilterChip(

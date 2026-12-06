@@ -27,7 +27,7 @@ static void usage(FILE *out, const char *prog) {
       "[tun|auto] [local_tun_ip|auto] [remote_tun_ip|auto] [gw_ip|auto]\n"
       "  %s [options] test <keyfile|base64> <server_host> [port|auto]\n\n"
       "Options:\n"
-      "  -M, --mode <reliable|fixedrate|datagram|rateless>  delivery mode "
+      "  -M, --mode <reliable|auto|fixedrate|datagram|rateless>  delivery mode "
       "(default: reliable)\n"
       "  -m, --mtu <1280..1500>                             tunnel MTU "
       "(default: 1380)\n"

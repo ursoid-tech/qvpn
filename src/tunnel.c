@@ -31,7 +31,12 @@
 #define INJECT_RING_CAP 512U
 #define TUN_TX_RING_CAP 256U
 #define MAX_DISCOVERED_IFACES 32U
+#define QLINQ_VPN_MAX_LANES 2U
 #define QLINQ_VPN_PROBE_TRACK_NAME "qlinq-vpn/probe"
+#define QLINQ_VPN_AUTO_PROBE_TRACK_NAME "qlinq-vpn/auto/probe"
+#define QLINQ_VPN_AUTO_STREAM_TRACK_NAME "qlinq-vpn/auto/stream"
+#define QLINQ_VPN_AUTO_DGRAM_TRACK_NAME "qlinq-vpn/auto/dgram"
+#define QLINQ_VPN_DGRAM_PENDING_MAX_NS 5000000ULL
 #define QLINQ_VPN_APP_ERROR_CODE_REPLACED 0x104U
 #define QLINQ_VPN_APP_ERROR_REPLACED                                           \
   QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(QLINQ_VPN_APP_ERROR_CODE_REPLACED)
@@ -132,6 +137,8 @@ const char *qlinq_vpn_mode_name(qlinq_vpn_mode_t mode) {
     return "rateless";
   case QLINQ_VPN_MODE_RELIABLE:
     return "reliable";
+  case QLINQ_VPN_MODE_AUTO:
+    return "auto";
   default:
     return "reliable";
   }
@@ -154,6 +161,10 @@ bool qlinq_vpn_mode_parse(const char *s, qlinq_vpn_mode_t *out) {
   }
   if (strcmp(s, "reliable") == 0) {
     *out = QLINQ_VPN_MODE_RELIABLE;
+    return true;
+  }
+  if (strcmp(s, "auto") == 0) {
+    *out = QLINQ_VPN_MODE_AUTO;
     return true;
   }
   return false;
@@ -332,6 +343,14 @@ bool qlinq_vpn_pq_parse(const char *s, qlinq_vpn_pq_t *out) {
   return false;
 }
 
+typedef struct {
+  moq_track_id_t track;
+  uint64_t next_seq;
+  uint64_t next_group;
+  bool client_sub_ok;
+  bool server_sub_ok;
+} qlinq_vpn_lane_t;
+
 /* runtime state owned exclusively by the session worker thread */
 typedef struct {
   const qlinq_vpn_config_t *cfg;
@@ -342,12 +361,12 @@ typedef struct {
   transport_t *transport;
   transport_conn_t *active_conn;
   transport_conn_t *authed_conns[TRANSPORT_DEFAULT_MAX_CONNECTIONS];
-  moq_track_id_t track;
-  uint64_t next_seq;
-  uint64_t next_group;
+  qlinq_vpn_lane_t lanes[QLINQ_VPN_MAX_LANES];
+  size_t lane_count;
+  moq_track_id_t probe_track;
+  size_t last_dgram_sym;
   bool peer_ready;
   bool client_auth_ok;
-  bool client_sub_ok;
   bool fatal_failed;
   bool terminal_state_emitted;
   bool tun_failed;
@@ -366,6 +385,7 @@ typedef struct {
   int tun_fd;
   uint8_t tun_pending[QLINQ_VPN_MAX_PACKET_SIZE];
   size_t tun_pending_len;
+  uint64_t tun_pending_since_ns;
   qlinq_vpn_pkt_slot_t tun_tx_ring[TUN_TX_RING_CAP];
   size_t tun_tx_head;
   size_t tun_tx_tail;
@@ -1095,7 +1115,8 @@ static bool server_source_allowed(const qlinq_vpn_runtime_t *rt,
 /* clamp TCP MSS to fit a single QUIC datagram symbol without splitting */
 static uint16_t effective_tcp_mss_mtu(const qlinq_vpn_runtime_t *rt) {
   uint16_t mtu = rt->cfg->mtu;
-  if (rt->cfg->mode == QLINQ_VPN_MODE_RELIABLE || !rt->transport)
+  if (rt->cfg->mode == QLINQ_VPN_MODE_RELIABLE ||
+      rt->cfg->mode == QLINQ_VPN_MODE_AUTO || !rt->transport)
     return mtu;
   size_t sym = transport_get_datagram_symbol_size(rt->transport);
   if (sym == 0)
@@ -1222,7 +1243,8 @@ static bool classify_fatal_client_close(const transport_disconnect_t *info,
       replaced || (d->application_error &&
                    (d->error_code == 0x101U || d->error_code == 0x103U ||
                     (d->error_code == 0x100U && d->reason &&
-                     strstr(d->reason, "delivery mode") != NULL)));
+                     (strstr(d->reason, "delivery mode") != NULL ||
+                      strstr(d->reason, "unexpected VPN track") != NULL))));
   if (!fatal_crypto && !fatal_app)
     return false;
   if (msg_out) {
@@ -1246,6 +1268,55 @@ static void check_client_closing_error(qlinq_vpn_runtime_t *rt) {
     fail_client_session(rt, msg);
 }
 
+static qlinq_vpn_lane_t *find_lane_by_name(qlinq_vpn_runtime_t *rt,
+                                           const moq_track_id_t *tid) {
+  if (!rt || !tid)
+    return NULL;
+  for (size_t i = 0; i < rt->lane_count; i++) {
+    if (rt->lanes[i].track.type == tid->type &&
+        strcmp(rt->lanes[i].track.name, tid->name) == 0)
+      return &rt->lanes[i];
+  }
+  return NULL;
+}
+
+static void reset_lane_subscriptions(qlinq_vpn_runtime_t *rt, bool client_side,
+                                     bool server_side) {
+  for (size_t i = 0; i < rt->lane_count; i++) {
+    if (client_side)
+      rt->lanes[i].client_sub_ok = false;
+    if (server_side)
+      rt->lanes[i].server_sub_ok = false;
+  }
+  rt->last_dgram_sym = 0;
+}
+
+static bool all_client_lanes_subscribed(const qlinq_vpn_runtime_t *rt) {
+  for (size_t i = 0; i < rt->lane_count; i++) {
+    if (!rt->lanes[i].client_sub_ok)
+      return false;
+  }
+  return rt->lane_count > 0;
+}
+
+static bool all_server_lanes_subscribed(const qlinq_vpn_runtime_t *rt) {
+  for (size_t i = 0; i < rt->lane_count; i++) {
+    if (!rt->lanes[i].server_sub_ok)
+      return false;
+  }
+  return rt->lane_count > 0;
+}
+
+static bool any_lane_ready(const qlinq_vpn_runtime_t *rt) {
+  if (!rt || !rt->transport)
+    return false;
+  for (size_t i = 0; i < rt->lane_count; i++) {
+    if (transport_is_track_ready(rt->transport, &rt->lanes[i].track))
+      return true;
+  }
+  return false;
+}
+
 static void on_transport_event(void *user_data, const transport_event_t *ev) {
   qlinq_vpn_runtime_t *rt = user_data;
   if (!rt || !ev)
@@ -1256,7 +1327,7 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
     if (rt->cfg->role == QLINQ_VPN_ROLE_CLIENT) {
       rt->active_conn = ev->conn;
       rt->client_auth_ok = false;
-      rt->client_sub_ok = false;
+      reset_lane_subscriptions(rt, true, false);
       if (!transport_send_auth(rt->transport, ev->conn, rt->creds.auth_token,
                                sizeof(rt->creds.auth_token))) {
         fail_client_session(rt, "cannot send authentication request");
@@ -1289,19 +1360,26 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
     if (rt->cfg->role == QLINQ_VPN_ROLE_CLIENT && ev->conn == rt->active_conn) {
       if (ev->auth.success) {
         rt->client_auth_ok = true;
-        moq_track_id_t sub_track = rt->track;
         if (rt->test_only) {
-          snprintf(sub_track.name, sizeof(sub_track.name), "%s",
-                   QLINQ_VPN_PROBE_TRACK_NAME);
-        }
-        if (!transport_subscribe_conn(rt->transport, ev->conn, sub_track)) {
-          fail_client_session(rt, "cannot subscribe to VPN track");
-          break;
-        }
-        if (rt->client_sub_ok && !rt->peer_ready) {
-          rt->peer_ready = true;
-          if (!rt->test_only)
+          if (!transport_subscribe_conn(rt->transport, ev->conn,
+                                        rt->probe_track)) {
+            fail_client_session(rt, "cannot subscribe to VPN track");
+            break;
+          }
+        } else {
+          for (size_t i = 0; i < rt->lane_count; i++) {
+            if (!transport_subscribe_conn(rt->transport, ev->conn,
+                                          rt->lanes[i].track)) {
+              fail_client_session(rt, "cannot subscribe to VPN track");
+              break;
+            }
+          }
+          if (rt->fatal_failed)
+            break;
+          if (all_client_lanes_subscribed(rt) && !rt->peer_ready) {
+            rt->peer_ready = true;
             update_state(rt, QLINQ_VPN_STATE_CONNECTED, "connected");
+          }
         }
       } else {
         fail_client_session(rt, "authentication rejected");
@@ -1311,12 +1389,43 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
 
   case TRANSPORT_EVENT_SUBSCRIBE:
     if (rt->cfg->role == QLINQ_VPN_ROLE_CLIENT && ev->conn == rt->active_conn) {
-      const char *expected_name =
-          rt->test_only ? QLINQ_VPN_PROBE_TRACK_NAME : rt->track.name;
-      if (ev->track_id.type != rt->track.type ||
-          strcmp(ev->track_id.name, expected_name) != 0)
+      if (rt->test_only) {
+        if (ev->track_id.type != rt->probe_track.type ||
+            strcmp(ev->track_id.name, rt->probe_track.name) != 0) {
+          if (has_prefix(ev->track_id.name, "qlinq-vpn/")) {
+            rt->active_conn = NULL;
+            transport_close_conn_with_error(rt->transport, ev->conn,
+                                            TRANSPORT_APP_ERROR_PROTOCOL,
+                                            "delivery mode mismatch");
+            fail_client_session(rt, "delivery mode mismatch with server");
+          }
+          break;
+        }
+        if (ev->track_id.flags != rt->probe_track.flags) {
+          rt->active_conn = NULL;
+          transport_close_conn_with_error(rt->transport, ev->conn,
+                                          TRANSPORT_APP_ERROR_PROTOCOL,
+                                          "delivery mode mismatch");
+          fail_client_session(rt, "delivery mode mismatch with server");
+          break;
+        }
+        if (rt->client_auth_ok && !rt->peer_ready)
+          rt->peer_ready = true;
         break;
-      if (ev->track_id.flags != rt->track.flags) {
+      }
+
+      qlinq_vpn_lane_t *lane = find_lane_by_name(rt, &ev->track_id);
+      if (!lane) {
+        if (has_prefix(ev->track_id.name, "qlinq-vpn/")) {
+          rt->active_conn = NULL;
+          transport_close_conn_with_error(rt->transport, ev->conn,
+                                          TRANSPORT_APP_ERROR_PROTOCOL,
+                                          "delivery mode mismatch");
+          fail_client_session(rt, "delivery mode mismatch with server");
+        }
+        break;
+      }
+      if (ev->track_id.flags != lane->track.flags) {
         rt->active_conn = NULL;
         transport_close_conn_with_error(rt->transport, ev->conn,
                                         TRANSPORT_APP_ERROR_PROTOCOL,
@@ -1324,28 +1433,32 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
         fail_client_session(rt, "delivery mode mismatch with server");
         break;
       }
-      rt->client_sub_ok = true;
-      if (rt->client_auth_ok && !rt->peer_ready) {
+      lane->client_sub_ok = true;
+      if (rt->client_auth_ok && all_client_lanes_subscribed(rt) &&
+          !rt->peer_ready) {
         rt->peer_ready = true;
-        if (!rt->test_only)
-          update_state(rt, QLINQ_VPN_STATE_CONNECTED, "connected");
+        update_state(rt, QLINQ_VPN_STATE_CONNECTED, "connected");
       }
     } else if (rt->cfg->role == QLINQ_VPN_ROLE_SERVER) {
       if (!authed_conn_has(rt, ev->conn))
         break;
-      bool is_probe =
-          ev->track_id.type == rt->track.type &&
-          strcmp(ev->track_id.name, QLINQ_VPN_PROBE_TRACK_NAME) == 0;
-      bool is_tunnel = ev->track_id.type == rt->track.type &&
-                       strcmp(ev->track_id.name, rt->track.name) == 0;
-      if (!is_probe && !is_tunnel) {
+      bool is_probe = ev->track_id.type == rt->probe_track.type &&
+                      strcmp(ev->track_id.name, rt->probe_track.name) == 0;
+      qlinq_vpn_lane_t *lane =
+          is_probe ? NULL : find_lane_by_name(rt, &ev->track_id);
+      if (!is_probe && !lane) {
+        bool mode_mismatch = has_prefix(ev->track_id.name, "qlinq-vpn/");
+        if (mode_mismatch)
+          emit_log(rt, 1, "rejected peer with incompatible delivery mode");
         authed_conn_remove(rt, ev->conn);
-        transport_close_conn_with_error(rt->transport, ev->conn,
-                                        TRANSPORT_APP_ERROR_PROTOCOL,
-                                        "unexpected VPN track");
+        transport_close_conn_with_error(
+            rt->transport, ev->conn, TRANSPORT_APP_ERROR_PROTOCOL,
+            mode_mismatch ? "delivery mode mismatch" : "unexpected VPN track");
         break;
       }
-      if (ev->track_id.flags != rt->track.flags) {
+      uint8_t expected_flags =
+          is_probe ? rt->probe_track.flags : lane->track.flags;
+      if (ev->track_id.flags != expected_flags) {
         emit_log(rt, 1, "rejected peer with incompatible delivery mode");
         authed_conn_remove(rt, ev->conn);
         transport_close_conn_with_error(rt->transport, ev->conn,
@@ -1362,31 +1475,46 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
       }
       /* single-client VPN: promote before acknowledging so early data is kept
        */
-      if (rt->active_conn && rt->active_conn != ev->conn) {
-        authed_conn_remove(rt, rt->active_conn);
-        transport_close_conn_with_error(rt->transport, rt->active_conn,
-                                        QLINQ_VPN_APP_ERROR_REPLACED,
-                                        "replaced by newer client");
+      if (rt->active_conn != ev->conn) {
+        if (rt->active_conn) {
+          authed_conn_remove(rt, rt->active_conn);
+          transport_close_conn_with_error(rt->transport, rt->active_conn,
+                                          QLINQ_VPN_APP_ERROR_REPLACED,
+                                          "replaced by newer client");
+        }
+        rt->active_conn = ev->conn;
+        rt->peer_ready = false;
+        reset_lane_subscriptions(rt, false, true);
       }
-      rt->active_conn = ev->conn;
-      rt->peer_ready = true;
-      if (!transport_subscribe_conn(rt->transport, ev->conn, rt->track)) {
+      bool was_ready = rt->peer_ready;
+      lane->server_sub_ok = true;
+      if (!transport_subscribe_conn(rt->transport, ev->conn, lane->track)) {
         rt->active_conn = NULL;
         rt->peer_ready = false;
+        reset_lane_subscriptions(rt, false, true);
         authed_conn_remove(rt, ev->conn);
         transport_close_conn(rt->transport, ev->conn);
         break;
       }
-      update_state(rt, QLINQ_VPN_STATE_CONNECTED, "client authenticated");
+      if (!was_ready && all_server_lanes_subscribed(rt)) {
+        rt->peer_ready = true;
+        update_state(rt, QLINQ_VPN_STATE_CONNECTED, "client authenticated");
+      }
     }
     break;
 
   case TRANSPORT_EVENT_OBJECT: {
-    if (!rt->peer_ready || ev->conn != rt->active_conn ||
-        ev->track_id.type != rt->track.type ||
-        ev->track_id.flags != rt->track.flags ||
-        strcmp(ev->track_id.name, rt->track.name) != 0 || !ev->object.data ||
+    if (ev->conn != rt->active_conn || !ev->object.data ||
         ev->object.size == 0) {
+      rt->dropped_packets++;
+      break;
+    }
+    qlinq_vpn_lane_t *lane = find_lane_by_name(rt, &ev->track_id);
+    bool lane_ready =
+        lane && ev->track_id.flags == lane->track.flags &&
+        (rt->cfg->role == QLINQ_VPN_ROLE_SERVER ? lane->server_sub_ok
+                                                : rt->peer_ready);
+    if (!lane_ready) {
       rt->dropped_packets++;
       break;
     }
@@ -1415,7 +1543,7 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
       rt->active_conn = NULL;
       rt->peer_ready = false;
       rt->client_auth_ok = false;
-      rt->client_sub_ok = false;
+      reset_lane_subscriptions(rt, true, true);
     }
     if (rt->cfg->role == QLINQ_VPN_ROLE_CLIENT && !rt->fatal_failed &&
         (was_active || rt->active_conn == NULL)) {
@@ -1437,6 +1565,22 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
   }
 }
 
+static qlinq_vpn_lane_t *select_packet_lane(qlinq_vpn_runtime_t *rt,
+                                            const uint8_t *pkt, size_t ip_len) {
+  if (rt->cfg->mode != QLINQ_VPN_MODE_AUTO || rt->lane_count < 2U)
+    return &rt->lanes[0];
+  if (qlinq_vpn_classify_packet(pkt, ip_len) != QLINQ_VPN_PKT_DATAGRAM)
+    return &rt->lanes[0];
+  size_t sym = transport_get_datagram_symbol_size(rt->transport);
+  if (sym > 0)
+    rt->last_dgram_sym = sym;
+  size_t fit = sym > 0 ? sym : rt->last_dgram_sym;
+  /* spill oversized UDP/ICMP onto reliable stream to avoid 2-symbol splits */
+  if (fit == 0 || ip_len > fit)
+    return &rt->lanes[0];
+  return &rt->lanes[1];
+}
+
 static bool send_inner_packet(qlinq_vpn_runtime_t *rt, uint8_t *pkt,
                               size_t len) {
   size_t ip_len = qlinq_vpn_ip_packet_len(pkt, len);
@@ -1446,10 +1590,11 @@ static bool send_inner_packet(qlinq_vpn_runtime_t *rt, uint8_t *pkt,
   }
   qlinq_vpn_clamp_tcp_mss(pkt, ip_len, effective_tcp_mss_mtu(rt));
 
+  qlinq_vpn_lane_t *lane = select_packet_lane(rt, pkt, ip_len);
   moq_object_t obj = {
-      .track_id = rt->track,
-      .group_id = rt->next_group,
-      .object_id = rt->next_seq,
+      .track_id = lane->track,
+      .group_id = lane->next_group,
+      .object_id = lane->next_seq,
       .data = pkt,
       .size = ip_len,
       .is_keyframe = true,
@@ -1458,8 +1603,8 @@ static bool send_inner_packet(qlinq_vpn_runtime_t *rt, uint8_t *pkt,
   qlinq_send_result_t res = transport_publish_ex(rt->transport, &obj);
   if (res == QLINQ_SEND_WOULD_BLOCK)
     return false;
-  rt->next_group++;
-  rt->next_seq++;
+  lane->next_group++;
+  lane->next_seq++;
   if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_BUFFERED ||
       res == QLINQ_SEND_PARTIAL) {
     rt->tx_packets++;
@@ -1681,7 +1826,7 @@ static bool config_valid(const qlinq_vpn_config_t *cfg, char *err_buf,
        cfg->role == QLINQ_VPN_ROLE_SERVER) &&
       cfg->mtu >= QLINQ_VPN_MIN_MTU && cfg->mtu <= QLINQ_VPN_MAX_MTU &&
       cfg->port != 0 && cfg->mode >= QLINQ_VPN_MODE_FIXEDRATE &&
-      cfg->mode <= QLINQ_VPN_MODE_RELIABLE && cfg->cc >= QLINQ_VPN_CC_BBR &&
+      cfg->mode <= QLINQ_VPN_MODE_AUTO && cfg->cc >= QLINQ_VPN_CC_BBR &&
       cfg->cc <= QLINQ_VPN_CC_PICO && cfg->pq >= QLINQ_VPN_PQ_CLASSICAL &&
       cfg->pq <= QLINQ_VPN_PQ_REQUIRE_HYBRID &&
       cfg->uplink_count <= QLINQ_VPN_MAX_UPLINKS && cfg->borrowed_tun_fd >= -1;
@@ -1935,22 +2080,43 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     rt->has_peer_v6 = peer6[0] && inet_pton(AF_INET6, peer6, &rt->peer_v6) == 1;
   }
 
-  rt->track.type = MOQ_TRACK_DATA;
-  snprintf(rt->track.name, sizeof(rt->track.name), "%s", QLINQ_VPN_TRACK_NAME);
-  switch (cfg->mode) {
-  case QLINQ_VPN_MODE_FIXEDRATE:
-    rt->track.flags = MOQ_TRACK_FLAG_FEC_ENABLED;
-    break;
-  case QLINQ_VPN_MODE_RATELESS:
-    rt->track.flags = MOQ_TRACK_FLAG_FEC_ENABLED | MOQ_TRACK_FLAG_FEC_RATELESS;
-    break;
-  case QLINQ_VPN_MODE_RELIABLE:
-    rt->track.flags = MOQ_TRACK_FLAG_RELIABLE;
-    break;
-  case QLINQ_VPN_MODE_DATAGRAM:
-  default:
-    rt->track.flags = 0;
-    break;
+  if (cfg->mode == QLINQ_VPN_MODE_AUTO) {
+    rt->lane_count = 2U;
+    rt->lanes[0].track.type = MOQ_TRACK_DATA;
+    rt->lanes[0].track.flags = MOQ_TRACK_FLAG_RELIABLE;
+    snprintf(rt->lanes[0].track.name, sizeof(rt->lanes[0].track.name), "%s",
+             QLINQ_VPN_AUTO_STREAM_TRACK_NAME);
+    rt->lanes[1].track.type = MOQ_TRACK_DATA;
+    rt->lanes[1].track.flags = 0;
+    snprintf(rt->lanes[1].track.name, sizeof(rt->lanes[1].track.name), "%s",
+             QLINQ_VPN_AUTO_DGRAM_TRACK_NAME);
+    rt->probe_track = rt->lanes[0].track;
+    snprintf(rt->probe_track.name, sizeof(rt->probe_track.name), "%s",
+             QLINQ_VPN_AUTO_PROBE_TRACK_NAME);
+  } else {
+    rt->lane_count = 1U;
+    rt->lanes[0].track.type = MOQ_TRACK_DATA;
+    snprintf(rt->lanes[0].track.name, sizeof(rt->lanes[0].track.name), "%s",
+             QLINQ_VPN_TRACK_NAME);
+    switch (cfg->mode) {
+    case QLINQ_VPN_MODE_FIXEDRATE:
+      rt->lanes[0].track.flags = MOQ_TRACK_FLAG_FEC_ENABLED;
+      break;
+    case QLINQ_VPN_MODE_RATELESS:
+      rt->lanes[0].track.flags =
+          MOQ_TRACK_FLAG_FEC_ENABLED | MOQ_TRACK_FLAG_FEC_RATELESS;
+      break;
+    case QLINQ_VPN_MODE_RELIABLE:
+      rt->lanes[0].track.flags = MOQ_TRACK_FLAG_RELIABLE;
+      break;
+    case QLINQ_VPN_MODE_DATAGRAM:
+    default:
+      rt->lanes[0].track.flags = 0;
+      break;
+    }
+    rt->probe_track = rt->lanes[0].track;
+    snprintf(rt->probe_track.name, sizeof(rt->probe_track.name), "%s",
+             QLINQ_VPN_PROBE_TRACK_NAME);
   }
 
   uint64_t start_ns = mono_ns();
@@ -2227,8 +2393,8 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
       continue;
 
     /* drain injected packets from callback clients */
-    if (session && rt->peer_ready &&
-        transport_is_track_ready(rt->transport, &rt->track)) {
+    bool inject_pending = false;
+    if (session && rt->peer_ready && any_lane_ready(rt)) {
       bool sent_any = false;
       pthread_mutex_lock(&session->mu);
       while (session->inject_count > 0) {
@@ -2241,6 +2407,7 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
 
         if (!send_inner_packet(rt, local_pkt, local_len)) {
           pthread_mutex_lock(&session->mu);
+          inject_pending = (session->inject_count > 0);
           break;
         }
         sent_any = true;
@@ -2249,19 +2416,28 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
         session->inject_count--;
       }
       pthread_mutex_unlock(&session->mu);
-      if (sent_any) {
+      if (sent_any || inject_pending) {
         (void)transport_publish_flush(rt->transport);
         (void)transport_drive_tick(rt->transport, mono_ns());
       }
     }
 
     /* retry retained TUN packet before reading another from the device */
-    if (rt->tun_pending_len > 0 && rt->peer_ready &&
-        transport_is_track_ready(rt->transport, &rt->track)) {
-      if (send_inner_packet(rt, rt->tun_pending, rt->tun_pending_len)) {
+    if (rt->tun_pending_len > 0 && rt->peer_ready) {
+      if (any_lane_ready(rt) &&
+          send_inner_packet(rt, rt->tun_pending, rt->tun_pending_len)) {
         rt->tun_pending_len = 0;
         (void)transport_publish_flush(rt->transport);
         (void)transport_drive_tick(rt->transport, mono_ns());
+      } else if (cfg->mode == QLINQ_VPN_MODE_AUTO &&
+                 qlinq_vpn_classify_packet(rt->tun_pending,
+                                           rt->tun_pending_len) ==
+                     QLINQ_VPN_PKT_DATAGRAM &&
+                 mono_ns() - rt->tun_pending_since_ns >=
+                     QLINQ_VPN_DGRAM_PENDING_MAX_NS) {
+        /* drop aged best-effort datagram so TUN TCP reads are not starved */
+        rt->tun_pending_len = 0;
+        rt->dropped_packets++;
       }
     }
 
@@ -2293,8 +2469,7 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     int tun_pfd_idx = -1;
     if (rt->tun_fd >= 0) {
       short tun_ev = 0;
-      if (rt->tun_pending_len == 0 && rt->peer_ready &&
-          transport_is_track_ready(rt->transport, &rt->track))
+      if (rt->tun_pending_len == 0 && rt->peer_ready && any_lane_ready(rt))
         tun_ev |= POLLIN;
       if (rt->tun_tx_count > 0)
         tun_ev |= POLLOUT;
@@ -2318,7 +2493,7 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     } else {
       timeout_ms = 50;
     }
-    if (rt->tun_pending_len > 0 && timeout_ms > 1)
+    if ((rt->tun_pending_len > 0 || inject_pending) && timeout_ms > 1)
       timeout_ms = 1;
     for (size_t i = 0; i < rt->socket_count; i++) {
       if (rt->sockets[i].gro && transport_udp_gro_pending(rt->sockets[i].gro)) {
@@ -2356,7 +2531,7 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
           bool sent_tun = false;
           uint8_t pkt[QLINQ_VPN_MAX_PACKET_SIZE];
           for (unsigned b = 0; b < 64U && rt->tun_pending_len == 0; b++) {
-            if (!transport_is_track_ready(rt->transport, &rt->track))
+            if (!any_lane_ready(rt))
               break;
             ssize_t n = qlinq_vpn_os_tun_read(rt->tun_fd, pkt, sizeof(pkt));
             if (n == 0) {
@@ -2371,6 +2546,7 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
             if (!send_inner_packet(rt, pkt, (size_t)n)) {
               memcpy(rt->tun_pending, pkt, (size_t)n);
               rt->tun_pending_len = (size_t)n;
+              rt->tun_pending_since_ns = mono_ns();
               break;
             }
             sent_tun = true;

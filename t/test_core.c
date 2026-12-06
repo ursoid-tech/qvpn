@@ -424,7 +424,7 @@ static void test_tunnel_mode(qlinq_vpn_mode_t mode, uint16_t port) {
   assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
 
   /* verify handshake test succeeds with valid key and fails with wrong key */
-  if (mode == QLINQ_VPN_MODE_FIXEDRATE) {
+  if (mode == QLINQ_VPN_MODE_FIXEDRATE || mode == QLINQ_VPN_MODE_AUTO) {
     qlinq_vpn_config_t probe_cfg;
     qlinq_vpn_config_init(&probe_cfg, QLINQ_VPN_ROLE_CLIENT);
     memcpy(probe_cfg.key, key, QLINQ_VPN_KEY_BYTES);
@@ -465,7 +465,7 @@ static void test_tunnel_mode(qlinq_vpn_mode_t mode, uint16_t port) {
   assert(srv_rx.last_len == 44);
   uint16_t srv_mss =
       (uint16_t)((srv_rx.last_pkt[42] << 8) | srv_rx.last_pkt[43]);
-  if (mode == QLINQ_VPN_MODE_RELIABLE)
+  if (mode == QLINQ_VPN_MODE_RELIABLE || mode == QLINQ_VPN_MODE_AUTO)
     assert(srv_mss == 1340);
   else
     assert(srv_mss >= 1000 && srv_mss <= 1340);
@@ -477,7 +477,7 @@ static void test_tunnel_mode(qlinq_vpn_mode_t mode, uint16_t port) {
   assert(cli_rx.last_len == 44);
   uint16_t cli_mss =
       (uint16_t)((cli_rx.last_pkt[42] << 8) | cli_rx.last_pkt[43]);
-  if (mode == QLINQ_VPN_MODE_RELIABLE)
+  if (mode == QLINQ_VPN_MODE_RELIABLE || mode == QLINQ_VPN_MODE_AUTO)
     assert(cli_mss == 1340);
   else
     assert(cli_mss >= 1000 && cli_mss <= 1340);
@@ -840,6 +840,10 @@ static void test_delivery_mode_compatibility(uint16_t port) {
   bad_cfg.tun_output = NULL;
   assert(qlinq_vpn_client_test(&bad_cfg, 3000, err, sizeof(err)) != 0);
   assert(strstr(err, "delivery mode") != NULL);
+  bad_cfg.mode = QLINQ_VPN_MODE_AUTO;
+  assert(qlinq_vpn_client_test(&bad_cfg, 3000, err, sizeof(err)) != 0);
+  assert(strstr(err, "delivery mode") != NULL);
+  bad_cfg.mode = QLINQ_VPN_MODE_RELIABLE;
 
   /* mismatched session must fail without ever reporting CONNECTED */
   state_counter_t bad_states = {0};
@@ -1533,6 +1537,146 @@ static void test_ipv6_resolution_and_tunnel(uint16_t port) {
   printf("ok 15 - IPv6 server candidate preservation and end-to-end tunnel\n");
 }
 
+static size_t build_ipv4_l4_pkt(uint8_t *out, uint8_t proto, size_t total_len,
+                                uint8_t src_last, uint8_t dst_last) {
+  memset(out, 0x5a, total_len);
+  memset(out, 0, 20);
+  out[0] = 0x45;
+  out[2] = (uint8_t)(total_len >> 8);
+  out[3] = (uint8_t)(total_len & 0xffU);
+  out[8] = 64;
+  out[9] = proto;
+  out[12] = 192;
+  out[13] = 168;
+  out[14] = 192;
+  out[15] = src_last;
+  out[16] = 192;
+  out[17] = 168;
+  out[18] = 192;
+  out[19] = dst_last;
+  uint16_t csum = ones_complement_sum(out, 20, 0);
+  out[10] = (uint8_t)(csum >> 8);
+  out[11] = (uint8_t)(csum & 0xffU);
+  return total_len;
+}
+
+static void test_auto_mode_lane_routing(uint16_t port) {
+  qlinq_vpn_mode_t parsed = QLINQ_VPN_MODE_FIXEDRATE;
+  assert(qlinq_vpn_mode_parse("auto", &parsed) &&
+         parsed == QLINQ_VPN_MODE_AUTO);
+  assert(strcmp(qlinq_vpn_mode_name(QLINQ_VPN_MODE_AUTO), "auto") == 0);
+
+  /* verify L3/L4 packet classifier across TCP, UDP, ICMP, and fragments */
+  uint8_t p4[1500];
+  build_ipv4_l4_pkt(p4, 6, 64, 1, 254);
+  assert(qlinq_vpn_classify_packet(p4, 64) == QLINQ_VPN_PKT_STREAM);
+  build_ipv4_l4_pkt(p4, 17, 120, 1, 254);
+  assert(qlinq_vpn_classify_packet(p4, 120) == QLINQ_VPN_PKT_DATAGRAM);
+  p4[6] = 0x20;
+  p4[7] = 0x00;
+  assert(qlinq_vpn_classify_packet(p4, 120) == QLINQ_VPN_PKT_STREAM);
+  build_ipv4_l4_pkt(p4, 1, 64, 1, 254);
+  assert(qlinq_vpn_classify_packet(p4, 64) == QLINQ_VPN_PKT_DATAGRAM);
+
+  uint8_t p6[128];
+  memset(p6, 0, sizeof(p6));
+  p6[0] = 0x60;
+  p6[5] = 24;
+  p6[7] = 64;
+  p6[6] = 6;
+  assert(qlinq_vpn_classify_packet(p6, 64) == QLINQ_VPN_PKT_STREAM);
+  p6[6] = 17;
+  assert(qlinq_vpn_classify_packet(p6, 64) == QLINQ_VPN_PKT_DATAGRAM);
+  p6[6] = 58;
+  assert(qlinq_vpn_classify_packet(p6, 64) == QLINQ_VPN_PKT_DATAGRAM);
+  p6[6] = 44;
+  assert(qlinq_vpn_classify_packet(p6, 64) == QLINQ_VPN_PKT_STREAM);
+
+  uint8_t key[QLINQ_VPN_KEY_BYTES];
+  assert(qlinq_vpn_genkey(key));
+
+  rx_box_t srv_rx, cli_rx;
+  box_init(&srv_rx);
+  box_init(&cli_rx);
+
+  qlinq_vpn_config_t srv_cfg;
+  qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
+  srv_cfg.port = port;
+  srv_cfg.mtu = 1460;
+  srv_cfg.mode = QLINQ_VPN_MODE_AUTO;
+  srv_cfg.multipath = false;
+  srv_cfg.configure_os_network = false;
+  srv_cfg.tun_output = on_rx_packet;
+  srv_cfg.tun_output_user_data = &srv_rx;
+
+  char err[256] = {0};
+  qlinq_vpn_session_t *srv =
+      qlinq_vpn_session_start(&srv_cfg, err, sizeof(err));
+  assert(srv != NULL);
+  assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
+
+  /* single-track reliable client must be rejected by auto server */
+  qlinq_vpn_config_t mismatch_cfg;
+  qlinq_vpn_config_init(&mismatch_cfg, QLINQ_VPN_ROLE_CLIENT);
+  memcpy(mismatch_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(mismatch_cfg.server_host, sizeof(mismatch_cfg.server_host),
+           "127.0.0.1");
+  mismatch_cfg.port = port;
+  mismatch_cfg.mode = QLINQ_VPN_MODE_RELIABLE;
+  mismatch_cfg.multipath = false;
+  mismatch_cfg.configure_os_network = false;
+  mismatch_cfg.fwmark = 0;
+  assert(qlinq_vpn_client_test(&mismatch_cfg, 3000, err, sizeof(err)) != 0);
+  assert(strstr(err, "delivery mode") != NULL);
+
+  qlinq_vpn_config_t cli_cfg = mismatch_cfg;
+  cli_cfg.mtu = 1460;
+  cli_cfg.mode = QLINQ_VPN_MODE_AUTO;
+  cli_cfg.tun_output = on_rx_packet;
+  cli_cfg.tun_output_user_data = &cli_rx;
+
+  qlinq_vpn_session_t *cli =
+      qlinq_vpn_session_start(&cli_cfg, err, sizeof(err));
+  assert(cli != NULL);
+  assert(qlinq_vpn_session_wait_connected(cli, 5000, err, sizeof(err)));
+
+  /* 1. TCP goes over reliable stream lane (0 datagram objects recovered) */
+  uint8_t syn[64];
+  size_t syn_len = build_ipv4_tcp_syn(syn, 1460);
+  assert(qlinq_vpn_session_inject_packet(cli, syn, syn_len));
+  assert(box_wait_count(&srv_rx, 1, 3000));
+
+  /* 2. UDP and ICMP fitting a single symbol go over datagram lane */
+  build_ipv4_l4_pkt(p4, 17, 120, 1, 254);
+  assert(qlinq_vpn_session_inject_packet(cli, p4, 120));
+  build_ipv4_l4_pkt(p4, 1, 64, 1, 254);
+  assert(qlinq_vpn_session_inject_packet(cli, p4, 64));
+  assert(box_wait_count(&srv_rx, 3, 3000));
+
+  /* 3. oversized UDP (> datagram symbol cap) spills cleanly to stream lane */
+  build_ipv4_l4_pkt(p4, 17, 1440, 1, 254);
+  assert(qlinq_vpn_session_inject_packet(cli, p4, 1440));
+  assert(box_wait_count(&srv_rx, 4, 3000));
+  assert(srv_rx.last_len == 1440);
+
+  struct timespec settle = {.tv_sec = 0, .tv_nsec = 300000000L};
+  nanosleep(&settle, NULL);
+  qlinq_vpn_stats_t srv_st;
+  qlinq_vpn_session_get_stats(srv, &srv_st);
+  assert(srv_st.rx_packets == 4);
+  assert(srv_st.dropped_packets == 0);
+  assert(srv_st.fec_recovered == 2);
+
+  qlinq_vpn_session_destroy(cli);
+  qlinq_vpn_session_destroy(srv);
+  box_destroy(&cli_rx);
+  box_destroy(&srv_rx);
+  printf("ok 16 - auto mode splits TCP/oversized onto stream and UDP/ICMP onto "
+         "datagram\n");
+}
+
 int main(void) {
   test_keys_and_deterministic_mtls();
   test_packet_and_mss_clamping();
@@ -1540,8 +1684,9 @@ int main(void) {
   test_tunnel_mode(QLINQ_VPN_MODE_DATAGRAM, 29442);
   test_tunnel_mode(QLINQ_VPN_MODE_RATELESS, 29443);
   test_tunnel_mode(QLINQ_VPN_MODE_RELIABLE, 29444);
+  test_tunnel_mode(QLINQ_VPN_MODE_AUTO, 29453);
   printf("ok 3 - end-to-end encrypted tunnel (fixedrate, datagram, rateless, "
-         "reliable)\n");
+         "reliable, auto)\n");
   test_ios_bridge(29445);
   test_iface_loop_filter();
   test_session_validation_and_cleanup();
@@ -1556,5 +1701,6 @@ int main(void) {
   test_spoofed_source_busy_and_detached_tun(29451);
   test_dns_deadline_and_ios_async_cancel();
   test_ipv6_resolution_and_tunnel(29452);
+  test_auto_mode_lane_routing(29454);
   return 0;
 }

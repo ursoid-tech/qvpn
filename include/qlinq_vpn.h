@@ -32,8 +32,14 @@ typedef enum {
   QLINQ_VPN_MODE_FIXEDRATE = 0,
   QLINQ_VPN_MODE_DATAGRAM = 1,
   QLINQ_VPN_MODE_RATELESS = 2,
-  QLINQ_VPN_MODE_RELIABLE = 3
+  QLINQ_VPN_MODE_RELIABLE = 3,
+  QLINQ_VPN_MODE_AUTO = 4
 } qlinq_vpn_mode_t;
+
+typedef enum {
+  QLINQ_VPN_PKT_STREAM = 0,
+  QLINQ_VPN_PKT_DATAGRAM = 1
+} qlinq_vpn_pkt_class_t;
 
 typedef enum {
   QLINQ_VPN_CC_BBR = 0,
@@ -184,6 +190,7 @@ bool qlinq_vpn_iface_allowed(const qlinq_vpn_config_t *cfg,
 bool qlinq_vpn_derive_ipv6_from_ipv4(const char *ipv4_str, char ipv6_out[64]);
 int qlinq_vpn_ip_packet_version(const uint8_t *pkt, size_t len);
 size_t qlinq_vpn_ip_packet_len(const uint8_t *pkt, size_t len);
+qlinq_vpn_pkt_class_t qlinq_vpn_classify_packet(const uint8_t *pkt, size_t len);
 void qlinq_vpn_clamp_tcp_mss(uint8_t *pkt, size_t len, uint16_t mtu);
 
 /* run session synchronously on caller thread until stopped or fatal error */
