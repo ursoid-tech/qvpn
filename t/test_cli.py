@@ -37,4 +37,24 @@ with tempfile.TemporaryDirectory(prefix="qvpn-cli-") as directory:
     assert run("client", str(key), "x" * 300).returncode != 0
     assert run("client", str(key), "localhost", "4433", "auto", "invalid-ip").returncode != 0
 
+    invalid_media_cases = [
+        (("--media-lane", "test", str(key), "localhost"), "--media-lane requires --mode auto"),
+        (("-M", "reliable", "--media-lane", "test", str(key), "localhost"), "--media-lane requires --mode auto"),
+        (("-M", "fixedrate", "--media-lane", "test", str(key), "localhost"), "--media-lane requires --mode auto"),
+        (("-M", "auto", "--media-udp", "5004:60", "test", str(key), "localhost"), "unknown option '--media-udp'"),
+        (("-M", "auto", "--media-detect", "test", str(key), "localhost"), "unknown option '--media-detect'"),
+    ]
+
+    for cli_args, expected_err in invalid_media_cases:
+        result = run(*cli_args)
+        assert result.returncode != 0, cli_args
+        assert "failed to load 32-byte key" not in result.stderr, result.stderr
+        assert expected_err in result.stderr, (cli_args, result.stderr)
+
+    # Valid --media-lane control must pass CLI parsing, key loading, and
+    # config_valid(), reaching host resolution.
+    result = run("-M", "auto", "--media-lane", "test", str(key), ":::")
+    assert result.returncode != 0
+    assert "cannot resolve server host" in result.stderr, result.stderr
+
 print("ok - CLI numeric bounds, argument lengths, and key-file preservation")

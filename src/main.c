@@ -44,6 +44,8 @@ static void usage(FILE *out, const char *prog) {
       "telemetry every <ms> milliseconds\n"
       "      --stats-json                                   format periodic "
       "telemetry as JSON\n"
+      "      --media-lane                                   enable coded "
+      "RTP/SRTP/DSCP media lane (--mode auto)\n"
       "      --no-routes                                    create TUN without "
       "altering OS routes\n",
       prog, prog, prog, prog, prog);
@@ -236,6 +238,7 @@ int main(int argc, char **argv) {
   bool opt_stats_json = false;
   bool opt_multipath = true;
   bool opt_routes = true;
+  bool opt_media_lane = false;
   const char *opt_uplinks[QLINQ_VPN_MAX_UPLINKS];
   size_t opt_uplink_count = 0;
 
@@ -248,6 +251,8 @@ int main(int argc, char **argv) {
       opt_multipath = false;
     } else if (strcmp(a, "--no-routes") == 0) {
       opt_routes = false;
+    } else if (strcmp(a, "--media-lane") == 0) {
+      opt_media_lane = true;
     } else if (strcmp(a, "--stats-json") == 0) {
       opt_stats_json = true;
       if (opt_stats_ms == 0)
@@ -323,6 +328,11 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (opt_media_lane && opt_mode != QLINQ_VPN_MODE_AUTO) {
+    fprintf(stderr, "qlinq-vpn: --media-lane requires --mode auto\n");
+    return 1;
+  }
+
   qlinq_vpn_config_t cfg;
   qlinq_vpn_config_init(&cfg, is_server ? QLINQ_VPN_ROLE_SERVER
                                         : QLINQ_VPN_ROLE_CLIENT);
@@ -331,6 +341,7 @@ int main(int argc, char **argv) {
   cfg.pq = opt_pq;
   cfg.mtu = opt_mtu;
   cfg.multipath = opt_multipath;
+  cfg.auto_media_lane = opt_media_lane;
   cfg.configure_os_network = opt_routes;
   cfg.state_cb = state_logger;
   if (opt_stats_ms > 0) {
