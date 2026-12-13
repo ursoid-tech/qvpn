@@ -7,6 +7,7 @@
 /deps/
 /t/test_os
 /t/test_core
+/t/bench_rtp_media
 /clients/network-manager/nm-qlinq-vpn-service
 /clients/network-manager/qlinq-vpn-nm
 *.o
