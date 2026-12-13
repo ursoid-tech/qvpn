@@ -59,6 +59,8 @@ int qlinq_vpn_os_tun_create(char if_name[IFNAMSIZ], const char *wanted_name) {
     return -1;
   }
   snprintf(if_name, IFNAMSIZ, "%s", ifr.ifr_name);
+  /* avoid linux 500-pkt TUN ptr_ring tail-drops under softirq TCP bursts */
+  (void)qlinq_vpn_os_tun_set_txqlen(if_name, QLINQ_VPN_DEFAULT_TUN_TXQLEN);
   return fd;
 }
 #elif defined(__APPLE__)
@@ -178,6 +180,54 @@ int qlinq_vpn_os_tun_set_mtu(const char *if_name, uint16_t mtu) {
   close(fd);
   errno = err;
   return rc;
+}
+
+int qlinq_vpn_os_tun_set_txqlen(const char *if_name, uint32_t qlen) {
+#if defined(__linux__) && defined(SIOCSIFTXQLEN)
+  if (!if_name || !*if_name || qlen == 0 || qlen > INT_MAX) {
+    errno = EINVAL;
+    return -1;
+  }
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0)
+    return -1;
+  struct ifreq ifr;
+  memset(&ifr, 0, sizeof(ifr));
+  ifr.ifr_qlen = (int)qlen;
+  snprintf(ifr.ifr_name, IFNAMSIZ, "%.*s", (int)(IFNAMSIZ - 1), if_name);
+  int rc = ioctl(fd, SIOCSIFTXQLEN, &ifr);
+  int err = errno;
+  close(fd);
+  errno = err;
+  return rc;
+#else
+  (void)if_name;
+  (void)qlen;
+  return 0;
+#endif
+}
+
+bool qlinq_vpn_os_get_if_mtu(const char *if_name, uint16_t *mtu_out) {
+#ifdef SIOCGIFMTU
+  if (!if_name || !*if_name || !mtu_out)
+    return false;
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0)
+    return false;
+  struct ifreq ifr;
+  memset(&ifr, 0, sizeof(ifr));
+  snprintf(ifr.ifr_name, IFNAMSIZ, "%.*s", (int)(IFNAMSIZ - 1), if_name);
+  int rc = ioctl(fd, SIOCGIFMTU, &ifr);
+  close(fd);
+  if (rc != 0 || ifr.ifr_mtu <= 0 || ifr.ifr_mtu > UINT16_MAX)
+    return false;
+  *mtu_out = (uint16_t)ifr.ifr_mtu;
+  return true;
+#else
+  (void)if_name;
+  (void)mtu_out;
+  return false;
+#endif
 }
 
 #if defined(__APPLE__) || defined(__OpenBSD__)
@@ -901,6 +951,7 @@ bool qlinq_vpn_os_setup_network(const qlinq_vpn_config_t *cfg,
       snprintf(err_buf, err_cap, "failed to set MTU on %s", if_name);
     return false;
   }
+  (void)qlinq_vpn_os_tun_set_txqlen(if_name, QLINQ_VPN_DEFAULT_TUN_TXQLEN);
   if (!change_network(cfg, if_name, state, true)) {
     if (err_buf && err_cap)
       snprintf(err_buf, err_cap,

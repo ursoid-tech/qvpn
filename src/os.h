@@ -14,9 +14,13 @@
 #define IFNAMSIZ 16
 #endif
 
+#define QLINQ_VPN_DEFAULT_TUN_TXQLEN 4000U
+
 int qlinq_vpn_os_tun_create(char if_name[IFNAMSIZ], const char *wanted_name);
 bool qlinq_vpn_os_tun_query_name(int fd, char if_name[IFNAMSIZ]);
 int qlinq_vpn_os_tun_set_mtu(const char *if_name, uint16_t mtu);
+int qlinq_vpn_os_tun_set_txqlen(const char *if_name, uint32_t qlen);
+bool qlinq_vpn_os_get_if_mtu(const char *if_name, uint16_t *mtu_out);
 ssize_t qlinq_vpn_os_tun_read(int fd, uint8_t *buf, size_t cap);
 ssize_t qlinq_vpn_os_tun_write(int fd, const uint8_t *buf, size_t len);
 bool qlinq_vpn_os_set_nonblocking(int fd);

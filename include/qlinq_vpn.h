@@ -187,11 +187,28 @@ bool qlinq_vpn_iface_allowed(const qlinq_vpn_config_t *cfg,
                              const char *active_tun_name, const char *ifname,
                              const char *local_ip, unsigned int ifa_flags);
 
+typedef struct {
+  uint16_t src_port;
+  uint16_t dst_port;
+  uint8_t dscp;
+  uint32_t five_tuple_hash;
+  uint32_t bi_tuple_hash;
+  uint32_t bi_even_tuple_hash;
+  uint32_t bi_ip_hash;
+  const uint8_t *payload;
+  size_t payload_len;
+} qlinq_vpn_udp_info_t;
+
 bool qlinq_vpn_derive_ipv6_from_ipv4(const char *ipv4_str, char ipv6_out[64]);
 int qlinq_vpn_ip_packet_version(const uint8_t *pkt, size_t len);
 size_t qlinq_vpn_ip_packet_len(const uint8_t *pkt, size_t len);
 qlinq_vpn_pkt_class_t qlinq_vpn_classify_packet(const uint8_t *pkt, size_t len);
+bool qlinq_vpn_inspect_udp(const uint8_t *pkt, size_t len,
+                           qlinq_vpn_udp_info_t *out);
+bool qlinq_vpn_udp_ports(const uint8_t *pkt, size_t len, uint16_t *src_port,
+                         uint16_t *dst_port);
 void qlinq_vpn_clamp_tcp_mss(uint8_t *pkt, size_t len, uint16_t mtu);
+bool qlinq_vpn_mark_ip_ecn_ce(uint8_t *pkt, size_t len);
 
 /* run session synchronously on caller thread until stopped or fatal error */
 int qlinq_vpn_run(const qlinq_vpn_config_t *cfg,
