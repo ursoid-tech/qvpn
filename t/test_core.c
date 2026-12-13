@@ -1565,6 +1565,8 @@ static void test_auto_mode_lane_routing(uint16_t port) {
   qlinq_vpn_mode_t parsed = QLINQ_VPN_MODE_FIXEDRATE;
   assert(qlinq_vpn_mode_parse("auto", &parsed) &&
          parsed == QLINQ_VPN_MODE_AUTO);
+  assert(!qlinq_vpn_mode_parse("fec", &parsed));
+  assert(!qlinq_vpn_mode_parse("harq", &parsed));
   assert(strcmp(qlinq_vpn_mode_name(QLINQ_VPN_MODE_AUTO), "auto") == 0);
 
   /* verify L3/L4 packet classifier across TCP, UDP, ICMP, and fragments */

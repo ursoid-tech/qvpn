@@ -169,7 +169,7 @@ const char *qlinq_vpn_mode_name(qlinq_vpn_mode_t mode) {
 bool qlinq_vpn_mode_parse(const char *s, qlinq_vpn_mode_t *out) {
   if (!s || !out)
     return false;
-  if (strcmp(s, "fixedrate") == 0 || strcmp(s, "fec") == 0) {
+  if (strcmp(s, "fixedrate") == 0) {
     *out = QLINQ_VPN_MODE_FIXEDRATE;
     return true;
   }
@@ -3349,7 +3349,8 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
               .port = cfg->port,
               .idle_timeout_ms = 30000,
               .path_probe_interval_ms = 5000,
-              .receive_object_timeout_ms = 250,
+              .receive_object_timeout_ms =
+                  cfg->mode == QLINQ_VPN_MODE_RATELESS ? 2000 : 250,
               .reconnect_enabled =
                   (cfg->role == QLINQ_VPN_ROLE_CLIENT && !test_only),
               .reconnect_initial_delay_ms = 250,
@@ -3439,7 +3440,25 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     goto cleanup;
   }
 
-  if (cfg->mode == QLINQ_VPN_MODE_AUTO && cfg->auto_media_lane) {
+  if (cfg->mode == QLINQ_VPN_MODE_RATELESS) {
+    /* hybrid adaptive ARQ: P_0=0 on clean links, light proactive FEC under
+     * loss, SACK for small drops and rateless IR for bursts */
+    qlinq_repair_policy_t rpol;
+    qlinq_repair_policy_init(&rpol);
+    rpol.present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_REACTIVE |
+                   QLINQ_REPAIR_MAX_INITIAL_EXTRA;
+    rpol.proactive_confidence = 95.0;
+    rpol.reactive_repair = true;
+    rpol.max_initial_extra_percent = 15U;
+    if (!transport_set_track_repair_policy(rt->transport, &rt->lanes[0].track,
+                                           &rpol)) {
+      if (err_buf && err_cap)
+        snprintf(err_buf, err_cap,
+                 "failed to configure rateless HARQ repair policy");
+      update_state(rt, QLINQ_VPN_STATE_FAILED, "rateless policy init failed");
+      goto cleanup;
+    }
+  } else if (cfg->mode == QLINQ_VPN_MODE_AUTO && cfg->auto_media_lane) {
     uint32_t init_pct = cfg->media_max_initial_extra_pct
                             ? cfg->media_max_initial_extra_pct
                             : 25U;
