@@ -3418,6 +3418,10 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
   tcfg.ep.limits.max_stream_egress_bytes = 16U * 1024U * 1024U;
   tcfg.ep.limits.max_total_stream_egress_bytes = 64U * 1024U * 1024U;
   tcfg.ep.limits.max_stream_unsent_bytes = 384U * 1024U;
+  if (cfg->mode == QLINQ_VPN_MODE_RATELESS) {
+    tcfg.ep.limits.max_recovery_cache_bytes = 32U * 1024U * 1024U;
+    tcfg.ep.limits.max_active_receive_objects_per_peer = 1024U;
+  }
   if (enable_mp) {
     for (size_t i = 0; i < uplink_n; i++)
       tcfg.ep.path_interface_names[i] = uplink_ptrs[i];
@@ -3446,10 +3450,11 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     qlinq_repair_policy_t rpol;
     qlinq_repair_policy_init(&rpol);
     rpol.present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_REACTIVE |
-                   QLINQ_REPAIR_MAX_INITIAL_EXTRA;
+                   QLINQ_REPAIR_MAX_INITIAL_EXTRA | QLINQ_REPAIR_RACK;
     rpol.proactive_confidence = 95.0;
     rpol.reactive_repair = true;
     rpol.max_initial_extra_percent = 15U;
+    rpol.rack_repair = true;
     if (!transport_set_track_repair_policy(rt->transport, &rt->lanes[0].track,
                                            &rpol)) {
       if (err_buf && err_cap)
@@ -3471,11 +3476,13 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     qlinq_repair_policy_t mpol;
     qlinq_repair_policy_init(&mpol);
     mpol.present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_REACTIVE |
-                   QLINQ_REPAIR_MAX_INITIAL_EXTRA | QLINQ_REPAIR_MAX_EXTRA;
+                   QLINQ_REPAIR_MAX_INITIAL_EXTRA | QLINQ_REPAIR_MAX_EXTRA |
+                   QLINQ_REPAIR_RACK;
     mpol.proactive_confidence = (double)conf;
     mpol.reactive_repair = true;
     mpol.max_initial_extra_percent = init_pct;
     mpol.max_extra_percent = max_pct;
+    mpol.rack_repair = true;
     if (!transport_set_track_repair_policy(rt->transport, &rt->lanes[2].track,
                                            &mpol)) {
       if (err_buf && err_cap)
