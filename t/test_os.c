@@ -18,15 +18,33 @@ int __wrap_socket(int domain, int type, int protocol) {
   return open("/dev/null", O_RDONLY | O_CLOEXEC);
 }
 
+static unsigned g_txqlen_calls;
+
 int __wrap_ioctl(int fd, unsigned long request, ...) {
-  assert(fd >= 0 && request == SIOCSIFMTU);
+  assert(fd >= 0);
   va_list args;
   va_start(args, request);
-  const struct ifreq *ifr = va_arg(args, struct ifreq *);
-  assert(strcmp(ifr->ifr_name, "qvtest0") == 0);
-  assert(ifr->ifr_mtu == QLINQ_VPN_DEFAULT_MTU);
+  struct ifreq *ifr = va_arg(args, struct ifreq *);
+  int rc = 0;
+  if (request == SIOCSIFMTU) {
+    assert(strcmp(ifr->ifr_name, "qvtest0") == 0);
+    assert(ifr->ifr_mtu == QLINQ_VPN_DEFAULT_MTU);
+  } else if (request == SIOCSIFTXQLEN) {
+    assert(strcmp(ifr->ifr_name, "qvtest0") == 0);
+    assert(ifr->ifr_qlen > 0);
+    g_txqlen_calls++;
+  } else if (request == SIOCGIFMTU) {
+    if (strcmp(ifr->ifr_name, "wan0") == 0) {
+      ifr->ifr_mtu = 1460;
+    } else {
+      errno = ENODEV;
+      rc = -1;
+    }
+  } else {
+    abort();
+  }
   va_end(args);
-  return 0;
+  return rc;
 }
 
 static char test_dir[] = "/tmp/qlinq-vpn-test-os-XXXXXX";
@@ -396,6 +414,16 @@ int main(void) {
   test_failed_cleanup_retry();
   test_default_route_parsing();
   test_client_gateway_and_auto_server_route();
+  assert(g_txqlen_calls > 0);
+  assert(qlinq_vpn_os_tun_set_txqlen("qvtest0", QLINQ_VPN_DEFAULT_TUN_TXQLEN) ==
+         0);
+  assert(qlinq_vpn_os_tun_set_txqlen("qvtest0", 0) == -1);
+  assert(qlinq_vpn_os_tun_set_txqlen("", QLINQ_VPN_DEFAULT_TUN_TXQLEN) == -1);
+  uint16_t mtu = 0;
+  assert(qlinq_vpn_os_get_if_mtu("wan0", &mtu) && mtu == 1460U);
+  assert(!qlinq_vpn_os_get_if_mtu("missing0", &mtu));
+  assert(!qlinq_vpn_os_get_if_mtu(NULL, &mtu));
+  assert(!qlinq_vpn_os_get_if_mtu("wan0", NULL));
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
     char path[256];
     path_for(path, names[i]);

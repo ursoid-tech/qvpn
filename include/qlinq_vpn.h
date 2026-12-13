@@ -21,6 +21,7 @@ extern "C" {
 #define QLINQ_VPN_DEFAULT_FWMARK 42069U
 #define QLINQ_VPN_MAX_PACKET_SIZE 2048U
 #define QLINQ_VPN_MAX_UPLINKS 4U
+#define QLINQ_VPN_MEDIA_BUDGET_UNLIMITED UINT32_MAX
 #define QLINQ_VPN_TRACK_NAME "qlinq-vpn/ip"
 
 typedef enum {
@@ -92,9 +93,26 @@ typedef struct {
   uint64_t rx_packets;
   uint64_t rx_bytes;
   uint64_t dropped_packets;
+  uint64_t tx_expired_before_publish;
+  uint64_t tx_dgram_aged_drops;
+  uint64_t tx_aqm_drops;
+  uint64_t rx_expired_in_tun_ring;
   uint64_t fec_recovered;
   uint64_t fec_decoded;
   uint64_t fec_lost;
+  uint64_t udp_packets_sent;
+  uint64_t udp_bytes_sent;
+  uint64_t proactive_source_symbols_sent;
+  uint64_t proactive_source_bytes_sent;
+  uint64_t proactive_parity_symbols_sent;
+  uint64_t proactive_parity_bytes_sent;
+  uint64_t reactive_repair_bytes_sent;
+  uint64_t publish_expired_before_wire;
+  uint64_t records_expired_at_playout;
+  uint64_t nacks_suppressed_by_deadline;
+  uint64_t repairs_suppressed_by_deadline;
+  uint64_t media_flows_detected;
+  uint64_t media_packets_promoted;
   uint64_t reconnects;
   uint32_t rtt_ms;
   uint32_t active_paths;
@@ -135,6 +153,12 @@ typedef struct {
   bool multipath;
   char uplinks[QLINQ_VPN_MAX_UPLINKS][32];
   size_t uplink_count;
+  bool auto_media_lane;
+  uint32_t media_audio_budget_ms;
+  uint32_t media_video_budget_ms;
+  uint32_t media_max_initial_extra_pct;
+  uint32_t media_max_extra_pct;
+  uint8_t media_proactive_confidence;
   bool configure_os_network;
   bool block_ipv6_leak;
   uint32_t fwmark;
@@ -187,11 +211,28 @@ bool qlinq_vpn_iface_allowed(const qlinq_vpn_config_t *cfg,
                              const char *active_tun_name, const char *ifname,
                              const char *local_ip, unsigned int ifa_flags);
 
+typedef struct {
+  uint16_t src_port;
+  uint16_t dst_port;
+  uint8_t dscp;
+  uint32_t five_tuple_hash;
+  uint32_t bi_tuple_hash;
+  uint32_t bi_even_tuple_hash;
+  uint32_t bi_ip_hash;
+  const uint8_t *payload;
+  size_t payload_len;
+} qlinq_vpn_udp_info_t;
+
 bool qlinq_vpn_derive_ipv6_from_ipv4(const char *ipv4_str, char ipv6_out[64]);
 int qlinq_vpn_ip_packet_version(const uint8_t *pkt, size_t len);
 size_t qlinq_vpn_ip_packet_len(const uint8_t *pkt, size_t len);
 qlinq_vpn_pkt_class_t qlinq_vpn_classify_packet(const uint8_t *pkt, size_t len);
+bool qlinq_vpn_inspect_udp(const uint8_t *pkt, size_t len,
+                           qlinq_vpn_udp_info_t *out);
+bool qlinq_vpn_udp_ports(const uint8_t *pkt, size_t len, uint16_t *src_port,
+                         uint16_t *dst_port);
 void qlinq_vpn_clamp_tcp_mss(uint8_t *pkt, size_t len, uint16_t mtu);
+bool qlinq_vpn_mark_ip_ecn_ce(uint8_t *pkt, size_t len);
 
 /* run session synchronously on caller thread until stopped or fatal error */
 int qlinq_vpn_run(const qlinq_vpn_config_t *cfg,

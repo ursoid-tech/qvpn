@@ -4,7 +4,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 url=https://github.com/sleepybishop/qlinq.git
-revision=6fc20bd1e10e02bd10f07e0eff4e575191ee226f
+revision=958096eaef412671f489a56877ea042c0f905ce4
 target=$root/deps/qlinq
 
 if [ ! -e "$target" ]; then
@@ -34,15 +34,9 @@ if ! git -C "$target" diff --quiet HEAD --ignore-submodules=all; then
     exit 1
 fi
 git -C "$target" submodule foreach --quiet --recursive '
-    case "$displaypath" in
-        deps/quicly/deps/picotls) ;; # validated against recorded patch below
-        *) git diff --quiet HEAD --ignore-submodules=all || {
-            printf "Tracked edits in %s; existing changes were preserved.\n" "$displaypath" >&2
-            exit 1
-        } ;;
-    esac
+    git diff --quiet HEAD --ignore-submodules=all || {
+        printf "Tracked edits in %s; existing changes were preserved.\n" "$displaypath" >&2
+        exit 1
+    }
 '
-# apply and verify recorded picotls patch state
-python3 "$target/scripts/prepare_picotls.py"
-python3 "$target/scripts/prepare_picotls.py" --check
 printf '%s\n' "Transport dependency ready at $revision"

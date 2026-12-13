@@ -78,6 +78,12 @@ nm-client: libqlinq-vpn.a $(QLINQ_LIB)
 t/test_core: t/test_core.c clients/ios/QlinqVPNTunnel/QlinqVpnBridge.c clients/ios/QlinqVPNTunnel/QlinqVpnBridge.h libqlinq-vpn.a $(QLINQ_LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ t/test_core.c clients/ios/QlinqVPNTunnel/QlinqVpnBridge.c libqlinq-vpn.a $(QLINQ_LIB) $(LDFLAGS_SYS)
 
+t/bench_rtp_media: t/bench_rtp_media.c libqlinq-vpn.a $(QLINQ_LIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ t/bench_rtp_media.c libqlinq-vpn.a $(QLINQ_LIB) $(LDFLAGS_SYS)
+
+bench-media: t/bench_rtp_media
+	./t/bench_rtp_media $(BENCH_ARGS)
+
 ifeq ($(UNAME_S),Linux)
 t/test_os: t/test_os.c src/os.o src/packet.o
 	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -Wl,--wrap=socket,--wrap=ioctl -o $@ t/test_os.c src/os.o src/packet.o
@@ -85,7 +91,7 @@ t/test_os: t/test_os.c src/os.o src/packet.o
 check: t/test_os
 endif
 
-check: all t/test_core
+check: all t/test_core t/bench_rtp_media
 	./t/test_core
 	python3 t/test_cli.py
 	@if [ "$(UNAME_S)" = "Linux" ]; then ./t/test_os; fi
@@ -111,10 +117,10 @@ install: qlinq-vpn
 	install -m 755 qlinq-vpn $(DESTDIR)$(PREFIX)/sbin/qlinq-vpn
 
 clean:
-	rm -f qlinq-vpn libqlinq-vpn.a libqlinq-vpn.a.tmp src/*.o src/*.d t/test_core t/test_os .build-config .build-config.tmp
+	rm -f qlinq-vpn libqlinq-vpn.a libqlinq-vpn.a.tmp src/*.o src/*.d t/test_core t/bench_rtp_media t/test_os .build-config .build-config.tmp
 	@if [ -f clients/network-manager/Makefile ]; then $(MAKE) -C clients/network-manager clean; fi
 
 -include $(CORE_OBJS:.o=.d) src/main.d
 
 FORCE:
-.PHONY: all bootstrap-deps nm-client check check-sanitize indent install clean FORCE
+.PHONY: all bootstrap-deps nm-client check check-sanitize bench-media indent install clean FORCE
