@@ -12,8 +12,8 @@ managed certificates.
   and a post-TLS authentication token through HKDF-SHA256. Key input supports a
   raw file, base64, or 64-character hex. Everyone holding the key can impersonate
   either endpoint; rotate it everywhere to revoke access.
-- Four delivery modes: `fixedrate` Reed-Solomon FEC (default), `datagram`,
-  `rateless` RaptorQ FEC, and `reliable` streams. BBR is the default congestion
+- Four delivery modes: `reliable` streams (default), `datagram`, `fixedrate`
+  Reed-Solomon FEC, and `rateless` RaptorQ FEC. BBR is the default congestion
   controller. Optional hybrid key exchange depends on the linked TLS backend.
 - Multipath discovery across up to four interfaces, with per-path telemetry.
   `--uplink` filters additional discovered paths; the initial path follows the
