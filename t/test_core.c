@@ -2930,6 +2930,372 @@ static void test_auto_media_detection_bundle_and_adversarial(uint16_t port) {
          "deadline, and payload-independent DSCP\n");
 }
 
+static void write_mmtp_hdr_at(uint8_t *m, uint8_t b0, uint8_t b1,
+                              uint16_t packet_id, uint32_t ts, uint32_t seq,
+                              bool has_counter, uint32_t counter) {
+  m[0] = b0;
+  m[1] = b1;
+  m[2] = (uint8_t)(packet_id >> 8);
+  m[3] = (uint8_t)(packet_id & 0xffU);
+  m[4] = (uint8_t)(ts >> 24);
+  m[5] = (uint8_t)((ts >> 16) & 0xffU);
+  m[6] = (uint8_t)((ts >> 8) & 0xffU);
+  m[7] = (uint8_t)(ts & 0xffU);
+  m[8] = (uint8_t)(seq >> 24);
+  m[9] = (uint8_t)((seq >> 16) & 0xffU);
+  m[10] = (uint8_t)((seq >> 8) & 0xffU);
+  m[11] = (uint8_t)(seq & 0xffU);
+  if (has_counter) {
+    m[12] = (uint8_t)(counter >> 24);
+    m[13] = (uint8_t)((counter >> 16) & 0xffU);
+    m[14] = (uint8_t)((counter >> 8) & 0xffU);
+    m[15] = (uint8_t)(counter & 0xffU);
+  }
+}
+
+static void test_mmtp_media_detection(uint16_t port) {
+  uint8_t key[QLINQ_VPN_KEY_BYTES];
+  assert(qlinq_vpn_genkey(key));
+  char err[256] = {0};
+
+  rx_box_t srv_rx;
+  box_init(&srv_rx);
+
+  qlinq_vpn_config_t srv_cfg;
+  qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
+  memcpy(srv_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(srv_cfg.bind_ip, sizeof(srv_cfg.bind_ip), "127.0.0.1");
+  srv_cfg.port = port;
+  srv_cfg.mtu = 1460U;
+  srv_cfg.mode = QLINQ_VPN_MODE_AUTO;
+  srv_cfg.auto_media_lane = true;
+  srv_cfg.multipath = false;
+  srv_cfg.configure_os_network = false;
+  srv_cfg.tun_output = on_rx_packet;
+  srv_cfg.tun_output_user_data = &srv_rx;
+
+  qlinq_vpn_session_t *srv =
+      qlinq_vpn_session_start(&srv_cfg, err, sizeof(err));
+  assert(srv != NULL);
+  assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
+
+  int cli_sv[2];
+  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, cli_sv) == 0);
+  int sbuf = 1024 * 1024;
+  (void)setsockopt(cli_sv[0], SOL_SOCKET, SO_SNDBUF, &sbuf, sizeof(sbuf));
+  (void)setsockopt(cli_sv[1], SOL_SOCKET, SO_RCVBUF, &sbuf, sizeof(sbuf));
+
+  qlinq_vpn_config_t cli_cfg;
+  qlinq_vpn_config_init(&cli_cfg, QLINQ_VPN_ROLE_CLIENT);
+  memcpy(cli_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(cli_cfg.server_host, sizeof(cli_cfg.server_host), "127.0.0.1");
+  cli_cfg.port = port;
+  cli_cfg.mtu = 1460U;
+  cli_cfg.mode = QLINQ_VPN_MODE_AUTO;
+  cli_cfg.auto_media_lane = true;
+  cli_cfg.multipath = false;
+  cli_cfg.configure_os_network = false;
+  cli_cfg.fwmark = 0;
+  cli_cfg.borrowed_tun_fd = cli_sv[1];
+  cli_cfg.close_borrowed_tun = true;
+
+  qlinq_vpn_session_t *cli =
+      qlinq_vpn_session_start(&cli_cfg, err, sizeof(err));
+  assert(cli != NULL);
+  assert(qlinq_vpn_session_wait_connected(cli, 5000, err, sizeof(err)));
+
+  /* 1. negative MMTP cases: generic object (0x01), packet_id=0 MPU, reserved
+   * bits, invalid FEC/type pairing, bad extension length, constant/+1/downward
+   * timestamps, stalled packet_counter, orphan signaling, and QUIC short hdr */
+  size_t neg_sent = 0;
+  uint8_t pkt[160];
+  for (uint32_t s = 0; s < 8U; s++) {
+    /* generic object (type 0x01) is file delivery, not real-time media */
+    build_ipv4_udp_port_pkt(pkt, 120U, 1U, 254U, 49600U, 57000U);
+    write_mmtp_hdr_at(pkt + 28U, 0x00U, 0x01U, 0x0010U, 10000U + s * 2185U, s,
+                      false, 0U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 120U) == 120);
+
+    /* packet_id == 0 is reserved for PA signaling, not MPU */
+    build_ipv4_udp_port_pkt(pkt, 120U, 1U, 254U, 49601U, 57001U);
+    write_mmtp_hdr_at(pkt + 28U, 0x00U, 0x00U, 0x0000U, 10000U + s * 2185U, s,
+                      false, 0U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 120U) == 120);
+
+    /* v0 reserved bit r=1 (0x04) */
+    build_ipv4_udp_port_pkt(pkt, 120U, 1U, 254U, 49602U, 57002U);
+    write_mmtp_hdr_at(pkt + 28U, 0x04U, 0x00U, 0x0011U, 10000U + s * 2185U, s,
+                      false, 0U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 120U) == 120);
+
+    /* AL-FEC protected source (FEC_type == 1) and repair (FEC_type == 2) stay
+     * on the uncoded datagram lane to avoid double parity */
+    build_ipv4_udp_port_pkt(pkt, 120U, 1U, 254U, 49603U, 57003U);
+    write_mmtp_hdr_at(pkt + 28U, 0x08U, 0x00U, 0x0012U, 10000U + s * 2185U, s,
+                      false, 0U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 120U) == 120);
+
+    build_ipv4_udp_port_pkt(pkt, 120U, 1U, 254U, 49611U, 57011U);
+    write_mmtp_hdr_at(pkt + 28U, 0x10U, 0x03U, 0x0018U, 10000U + s * 2185U, s,
+                      false, 0U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 120U) == 120);
+
+    /* overflowing v0 header extension length */
+    build_ipv4_udp_port_pkt(pkt, 60U, 1U, 254U, 49604U, 57004U);
+    write_mmtp_hdr_at(pkt + 28U, 0x02U, 0x00U, 0x0013U, 10000U + s * 2185U, s,
+                      false, 0U);
+    pkt[42] = 0x01U;
+    pkt[43] = 0x00U;
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 60U) == 60);
+
+    /* constant timestamp, +1 timestamp, downward timestamp */
+    build_ipv4_udp_port_pkt(pkt, 120U, 1U, 254U, 49605U, 57005U);
+    write_mmtp_hdr_at(pkt + 28U, 0x00U, 0x00U, 0x0014U, 50000U, s, false, 0U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 120U) == 120);
+
+    build_ipv4_udp_port_pkt(pkt, 120U, 1U, 254U, 49606U, 57006U);
+    write_mmtp_hdr_at(pkt + 28U, 0x00U, 0x00U, 0x0015U, 50000U + s, s, false,
+                      0U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 120U) == 120);
+
+    build_ipv4_udp_port_pkt(pkt, 120U, 1U, 254U, 49607U, 57007U);
+    write_mmtp_hdr_at(pkt + 28U, 0x00U, 0x00U, 0x0016U, 50000U - s * 1000U, s,
+                      false, 0U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 120U) == 120);
+
+    /* C=1 with stalled packet_counter */
+    build_ipv4_udp_port_pkt(pkt, 120U, 1U, 254U, 49608U, 57008U);
+    write_mmtp_hdr_at(pkt + 28U, 0x20U, 0x00U, 0x0017U, 10000U + s * 2185U, s,
+                      true, 42U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 120U) == 120);
+
+    /* QUIC 1-RTT short header (0x40 + constant 8B DCID + changing bytes 8..11)
+     */
+    build_ipv4_udp_port_pkt(pkt, 120U, 1U, 254U, 49609U, 57009U);
+    write_mmtp_hdr_at(pkt + 28U, 0x40U, 0x00U, 0xabcdU, 0x11223344U,
+                      0x9e3779b1U * (s + 1U), false, 0U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 120U) == 120);
+    neg_sent += 11U;
+  }
+  /* orphan PA signaling on unpromoted 5-tuple must not promote */
+  build_ipv4_udp_port_pkt(pkt, 80U, 1U, 254U, 49610U, 57010U);
+  write_mmtp_hdr_at(pkt + 28U, 0x00U, 0x02U, 0x0000U, 10000U, 1U, false, 0U);
+  assert(qlinq_vpn_os_tun_write(cli_sv[0], pkt, 80U) == 80);
+  neg_sent++;
+
+  assert(box_wait_count(&srv_rx, neg_sent, 5000U));
+  qlinq_vpn_stats_t cli_st = {0}, srv_st = {0};
+  wait_stats_tx(cli, &cli_st, neg_sent, 2000U);
+  assert(cli_st.media_flows_detected == 0U);
+  assert(cli_st.media_packets_promoted == 0U);
+
+  /* 2. multiplexed unprotected MMTP session on (49700 -> 58000): v0 audio
+   * (C=1), v0 video (C=1, X=1, RAP, 2-pkt burst), and v1 video (Q=1, RAP) */
+  uint8_t aud[160], vid[1300], v1vid[900], sig[80];
+  size_t mmtp_sent = 0;
+  uint32_t pkt_counter = 100U;
+  for (uint32_t step = 0; step < 6U; step++) {
+    /* v0 audio MPU packet_id=0x0010, C=1 -> promotes on step 4 (2 promoted) */
+    build_ipv4_udp_port_pkt(aud, sizeof(aud), 1U, 254U, 49700U, 58000U);
+    write_mmtp_hdr_at(aud + 28U, 0x20U, 0x00U, 0x0010U, 100000U + step * 1311U,
+                      1000U + step, true, pkt_counter++);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], aud, sizeof(aud)) ==
+           (ssize_t)sizeof(aud));
+    mmtp_sent++;
+
+    /* v0 video MPU packet_id=0x0020, C=1, X=1 (4B ext), R=1 on pkt 0, 2 pkts
+     * per frame -> promotes on frame 2 pkt 0 (5th pkt -> 8 promoted) */
+    for (uint32_t fp = 0; fp < 2U; fp++) {
+      build_ipv4_udp_port_pkt(vid, sizeof(vid), 1U, 254U, 49700U, 58000U);
+      uint8_t b0 = (uint8_t)(0x22U | (fp == 0U ? 0x01U : 0x00U));
+      write_mmtp_hdr_at(vid + 28U, b0, 0x00U, 0x0020U, 200000U + step * 2185U,
+                        2000U + step * 2U + fp, true, pkt_counter++);
+      /* header_extension: type=0x0001, length=4 */
+      vid[44] = 0x00U;
+      vid[45] = 0x01U;
+      vid[46] = 0x00U;
+      vid[47] = 0x04U;
+      assert(qlinq_vpn_os_tun_write(cli_sv[0], vid, sizeof(vid)) ==
+             (ssize_t)sizeof(vid));
+      mmtp_sent++;
+    }
+
+    /* v1 video MPU packet_id=0x0030, Q=1, R=1 -> promotes on step 4 (2) */
+    build_ipv4_udp_port_pkt(v1vid, sizeof(v1vid), 1U, 254U, 49700U, 58000U);
+    write_mmtp_hdr_at(v1vid + 28U, 0x43U, 0x00U, 0x0030U,
+                      300000U + step * 2185U, 3000U + step, false, 0U);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], v1vid, sizeof(v1vid)) ==
+           (ssize_t)sizeof(v1vid));
+    mmtp_sent++;
+  }
+
+  /* forward PA signaling (packet_id=0x0000, type=0x02) on promoted 5-tuple */
+  build_ipv4_udp_port_pkt(sig, sizeof(sig), 1U, 254U, 49700U, 58000U);
+  write_mmtp_hdr_at(sig + 28U, 0x00U, 0x02U, 0x0000U, 215000U, 1U, false, 0U);
+  assert(qlinq_vpn_os_tun_write(cli_sv[0], sig, sizeof(sig)) ==
+         (ssize_t)sizeof(sig));
+  mmtp_sent++;
+
+  assert(box_wait_count(&srv_rx, neg_sent + mmtp_sent, 5000U));
+  wait_stats_tx(cli, &cli_st, neg_sent + mmtp_sent, 2000U);
+  wait_stats_rx(srv, &srv_st, neg_sent + mmtp_sent, 2000U);
+  assert(cli_st.media_flows_detected == 3U);
+  /* 2 audio + 8 v0 video + 2 v1 video + 1 PA signaling = 13 */
+  assert(cli_st.media_packets_promoted == 13U);
+
+  /* 3. reverse-direction MMTP signaling (server sends 0 MMTP media) promotes
+   * only on the promoted 5-tuple, not on an unrelated tuple */
+  build_ipv4_udp_port_pkt(sig, sizeof(sig), 254U, 1U, 58000U, 49700U);
+  write_mmtp_hdr_at(sig + 28U, 0x00U, 0x02U, 0x0000U, 220000U, 1U, false, 0U);
+  assert(qlinq_vpn_session_inject_packet(srv, sig, sizeof(sig)));
+
+  build_ipv4_udp_port_pkt(sig, sizeof(sig), 254U, 1U, 58099U, 49799U);
+  write_mmtp_hdr_at(sig + 28U, 0x00U, 0x02U, 0x0000U, 220000U, 1U, false, 0U);
+  assert(qlinq_vpn_session_inject_packet(srv, sig, sizeof(sig)));
+
+  struct pollfd cli_pfd = {.fd = cli_sv[0], .events = POLLIN};
+  uint8_t rx_tmp[256];
+  for (size_t r = 0; r < 2U; r++) {
+    assert(poll(&cli_pfd, 1, 3000) == 1 && (cli_pfd.revents & POLLIN));
+    assert(qlinq_vpn_os_tun_read(cli_sv[0], rx_tmp, sizeof(rx_tmp)) ==
+           (ssize_t)sizeof(sig));
+  }
+  wait_stats_tx(srv, &srv_st, 2U, 2000U);
+  assert(srv_st.media_flows_detected == 0U);
+  assert(srv_st.media_packets_promoted == 1U);
+
+  /* 4. 8 wildly out-of-window sequence jumps demote a promoted MMTP slot */
+  uint64_t prom_before = cli_st.media_packets_promoted;
+  for (uint32_t bad = 0; bad < 10U; bad++) {
+    build_ipv4_udp_port_pkt(aud, sizeof(aud), 1U, 254U, 49700U, 58000U);
+    write_mmtp_hdr_at(aud + 28U, 0x20U, 0x00U, 0x0010U, 9000000U,
+                      50000U + bad * 500U, true, pkt_counter++);
+    assert(qlinq_vpn_os_tun_write(cli_sv[0], aud, sizeof(aud)) ==
+           (ssize_t)sizeof(aud));
+  }
+  assert(box_wait_count(&srv_rx, neg_sent + mmtp_sent + 10U, 5000U));
+  wait_stats_tx(cli, &cli_st, neg_sent + mmtp_sent + 10U, 2000U);
+  assert(cli_st.media_packets_promoted == prom_before + 7U);
+
+  close(cli_sv[0]);
+  qlinq_vpn_session_destroy(cli);
+  qlinq_vpn_session_destroy(srv);
+  box_destroy(&srv_rx);
+
+  /* 5. MMTP audio (160 B single-pkt/frame) receives 55 ms audio deadline while
+   * both burst small-packet video (200 B) and large-packet video (1100 B)
+   * receive 220 ms video deadline */
+  int sv[2];
+  assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+  int tiny_buf = 4096;
+  (void)setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &tiny_buf, sizeof(tiny_buf));
+  (void)setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &tiny_buf, sizeof(tiny_buf));
+  assert(qlinq_vpn_os_set_nonblocking(sv[0]));
+
+  qlinq_vpn_config_t dl_srv = srv_cfg;
+  dl_srv.port = (uint16_t)(port + 1U);
+  dl_srv.tun_output = NULL;
+  dl_srv.tun_output_user_data = NULL;
+  dl_srv.borrowed_tun_fd = sv[1];
+  dl_srv.close_borrowed_tun = true;
+  srv = qlinq_vpn_session_start(&dl_srv, err, sizeof(err));
+  assert(srv != NULL);
+  assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
+
+  qlinq_vpn_config_t dl_cli = cli_cfg;
+  dl_cli.port = dl_srv.port;
+  dl_cli.borrowed_tun_fd = -1;
+  dl_cli.close_borrowed_tun = false;
+  dl_cli.media_audio_budget_ms = 55U;
+  dl_cli.media_video_budget_ms = 220U;
+  cli = qlinq_vpn_session_start(&dl_cli, err, sizeof(err));
+  assert(cli != NULL);
+  assert(qlinq_vpn_session_wait_connected(cli, 5000, err, sizeof(err)));
+
+  uint8_t m_aud[160], m_svid[200], m_bvid[1100], bulk[1440];
+  build_ipv4_udp_port_pkt(bulk, sizeof(bulk), 1U, 254U, 40001U, 9999U);
+  for (uint32_t w = 0; w < 4U; w++) {
+    build_ipv4_udp_port_pkt(m_aud, sizeof(m_aud), 1U, 254U, 49800U, 58100U);
+    write_mmtp_hdr_at(m_aud + 28U, 0x00U, 0x00U, 0x0101U, 10000U + w * 1311U,
+                      10U + w, false, 0U);
+    assert(qlinq_vpn_session_inject_packet(cli, m_aud, sizeof(m_aud)));
+
+    /* 2-packet same-TS burst on small 200B video frames */
+    build_ipv4_udp_port_pkt(m_svid, sizeof(m_svid), 1U, 254U, 49800U, 58100U);
+    write_mmtp_hdr_at(m_svid + 28U, 0x00U, 0x00U, 0x0102U,
+                      20000U + (w / 2U) * 2185U, 50U + w, false, 0U);
+    assert(qlinq_vpn_session_inject_packet(cli, m_svid, sizeof(m_svid)));
+
+    build_ipv4_udp_port_pkt(m_bvid, sizeof(m_bvid), 1U, 254U, 49800U, 58100U);
+    write_mmtp_hdr_at(m_bvid + 28U, 0x01U, 0x00U, 0x0103U, 30000U + w * 2185U,
+                      90U + w, false, 0U);
+    assert(qlinq_vpn_session_inject_packet(cli, m_bvid, sizeof(m_bvid)));
+  }
+  struct timespec warm_nap = {.tv_sec = 0, .tv_nsec = 30000000L};
+  nanosleep(&warm_nap, NULL);
+  uint8_t dbuf[2048];
+  while (qlinq_vpn_os_tun_read(sv[0], dbuf, sizeof(dbuf)) > 0) {
+  }
+
+  for (size_t i = 0; i < 16U; i++)
+    assert(qlinq_vpn_session_inject_packet(cli, bulk, sizeof(bulk)));
+  nanosleep(&warm_nap, NULL);
+
+  build_ipv4_udp_port_pkt(m_aud, sizeof(m_aud), 1U, 254U, 49800U, 58100U);
+  write_mmtp_hdr_at(m_aud + 28U, 0x00U, 0x00U, 0x0101U, 10000U + 4U * 1311U,
+                    14U, false, 0U);
+  m_aud[40] = 0xd1U;
+  assert(qlinq_vpn_session_inject_packet(cli, m_aud, sizeof(m_aud)));
+
+  build_ipv4_udp_port_pkt(m_svid, sizeof(m_svid), 1U, 254U, 49800U, 58100U);
+  write_mmtp_hdr_at(m_svid + 28U, 0x00U, 0x00U, 0x0102U, 20000U + 2U * 2185U,
+                    54U, false, 0U);
+  m_svid[40] = 0xd2U;
+  assert(qlinq_vpn_session_inject_packet(cli, m_svid, sizeof(m_svid)));
+
+  build_ipv4_udp_port_pkt(m_bvid, sizeof(m_bvid), 1U, 254U, 49800U, 58100U);
+  write_mmtp_hdr_at(m_bvid + 28U, 0x01U, 0x00U, 0x0103U, 30000U + 4U * 2185U,
+                    94U, false, 0U);
+  m_bvid[40] = 0xd3U;
+  assert(qlinq_vpn_session_inject_packet(cli, m_bvid, sizeof(m_bvid)));
+
+  struct timespec hold_nap = {.tv_sec = 0, .tv_nsec = 110000000L};
+  nanosleep(&hold_nap, NULL);
+
+  bool saw_aud = false, saw_svid = false, saw_bvid = false;
+  uint16_t sp = 0, dp = 0;
+  for (int round = 0; round < 20; round++) {
+    ssize_t n;
+    while ((n = qlinq_vpn_os_tun_read(sv[0], dbuf, sizeof(dbuf))) > 0) {
+      if (qlinq_vpn_udp_ports(dbuf, (size_t)n, &sp, &dp) && dp == 58100U &&
+          n > 40) {
+        if (dbuf[40] == 0xd1U)
+          saw_aud = true;
+        if (dbuf[40] == 0xd2U)
+          saw_svid = true;
+        if (dbuf[40] == 0xd3U)
+          saw_bvid = true;
+      }
+    }
+    if (saw_svid && saw_bvid)
+      break;
+    struct timespec drain_nap = {.tv_sec = 0, .tv_nsec = 10000000L};
+    nanosleep(&drain_nap, NULL);
+  }
+  wait_stats_rx_expired(srv, &srv_st, 1U, 2000U);
+  wait_stats_tx(cli, &cli_st, 15U, 2000U);
+  assert(cli_st.media_flows_detected == 3U);
+  assert(cli_st.media_packets_promoted == 3U);
+  assert(!saw_aud && saw_svid && saw_bvid);
+  assert(srv_st.rx_expired_in_tun_ring >= 1U);
+
+  close(sv[0]);
+  qlinq_vpn_session_destroy(cli);
+  qlinq_vpn_session_destroy(srv);
+  printf("ok 21 - MMTP v0/v1 detection, AL-FEC skip, signaling, demotion, "
+         "and audio/video deadlines\n");
+}
+
 int main(void) {
   test_keys_and_deterministic_mtls();
   test_packet_and_mss_clamping();
@@ -2959,5 +3325,6 @@ int main(void) {
   test_ecn_ce_and_fq_multiflow_burst(29456);
   test_auto_media_lane_policy_and_expiry(29457);
   test_auto_media_detection_bundle_and_adversarial(29460);
+  test_mmtp_media_detection(29462);
   return 0;
 }

@@ -45,7 +45,7 @@ static void usage(FILE *out, const char *prog) {
       "      --stats-json                                   format periodic "
       "telemetry as JSON\n"
       "      --media-lane                                   enable coded "
-      "RTP/SRTP/DSCP media lane (--mode auto)\n"
+      "RTP/SRTP/MMTP/DSCP media lane (--mode auto)\n"
       "      --no-routes                                    create TUN without "
       "altering OS routes\n",
       prog, prog, prog, prog, prog);
