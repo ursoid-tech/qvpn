@@ -51,6 +51,12 @@
 #define QLINQ_VPN_MEDIA_WARMUP_PKTS 5U
 #define QLINQ_VPN_MEDIA_WARMUP_MAX_NS 2000000000ULL
 #define QLINQ_VPN_MEDIA_IDLE_MAX_NS 10000000000ULL
+#define QLINQ_VPN_MEDIA_PROTO_RTP 0U
+#define QLINQ_VPN_MEDIA_PROTO_MMTP 1U
+#define QLINQ_VPN_RX_PEER_RTP (1U << 0)
+#define QLINQ_VPN_RX_PEER_MMTP (1U << 1)
+#define QLINQ_VPN_MMTP_TYPE_MPU 0x00U
+#define QLINQ_VPN_MMTP_TYPE_SIGNALING 0x02U
 #define FQ_BUCKETS 64U
 #define FQ_POOL_CAP 2048U
 #define FQ_QUANTUM_BYTES 1500
@@ -422,12 +428,14 @@ typedef struct {
   bool saw_bframe_pts;
   bool saw_marker_run;
   bool last_marker;
+  uint8_t proto;
   uint8_t pt;
   uint8_t valid_streak;
   uint8_t bad_streak;
-  uint16_t last_seq;
   uint16_t local_rtcp_port;
   uint16_t remote_rtcp_port;
+  uint32_t last_seq;
+  uint32_t last_counter;
   uint32_t init_ts;
   uint32_t last_ts;
   uint32_t ssrc;
@@ -443,6 +451,7 @@ typedef struct {
 
 typedef struct {
   bool active;
+  uint8_t proto_mask;
   uint16_t local_rtcp_port;
   uint16_t remote_rtcp_port;
   uint32_t bi_tuple_hash;
@@ -1315,6 +1324,79 @@ static bool parse_rtp_or_srtp_header(const uint8_t *p, size_t len,
   return true;
 }
 
+typedef struct {
+  uint8_t ver;
+  uint8_t type;
+  bool has_counter;
+  bool rap;
+  uint16_t packet_id;
+  uint32_t ts;
+  uint32_t seq;
+  uint32_t counter;
+} parsed_mmtp_hdr_t;
+
+static bool parse_mmtp_header(const uint8_t *p, size_t len,
+                              parsed_mmtp_hdr_t *out) {
+  if (!p || len < 13U)
+    return false;
+  uint8_t ver = (uint8_t)(p[0] >> 6);
+  if (ver > 1U)
+    return false;
+  bool has_counter = (p[0] & 0x20U) != 0U;
+  /* skip AL-FEC source/repair (FEC_type != 0) to avoid double parity */
+  if (((p[0] >> 3) & 0x03U) != 0U)
+    return false;
+  bool has_ext = false;
+  bool rap = false;
+  bool has_qos = false;
+  uint8_t type = 0U;
+  if (ver == 0U) {
+    /* ISO/IEC 23008-1 v0 reserved bits: byte 0 bit 2 and byte 1 bits 7..6 */
+    if ((p[0] & 0x04U) != 0U || (p[1] & 0xc0U) != 0U)
+      return false;
+    has_ext = (p[0] & 0x02U) != 0U;
+    rap = (p[0] & 0x01U) != 0U;
+    type = (uint8_t)(p[1] & 0x3fU);
+  } else {
+    /* ISO/IEC 23008-1 v1: X=bit 2, R=bit 1, Q=bit 0, type=low 4 bits */
+    has_ext = (p[0] & 0x04U) != 0U;
+    rap = (p[0] & 0x02U) != 0U;
+    has_qos = (p[0] & 0x01U) != 0U;
+    type = (uint8_t)(p[1] & 0x0fU);
+  }
+  if (type != QLINQ_VPN_MMTP_TYPE_MPU && type != QLINQ_VPN_MMTP_TYPE_SIGNALING)
+    return false;
+  size_t hdr_len = 12U + (has_counter ? 4U : 0U) + (has_qos ? 2U : 0U);
+  if (hdr_len >= len)
+    return false;
+  if (has_ext && (ver == 0U || (p[1] & 0xf0U) == 0U)) {
+    if (hdr_len + 4U > len)
+      return false;
+    uint16_t ext_len = (uint16_t)((p[hdr_len + 2U] << 8) | p[hdr_len + 3U]);
+    hdr_len += 4U + (size_t)ext_len;
+    if (hdr_len >= len)
+      return false;
+  }
+  uint16_t packet_id = (uint16_t)((p[2] << 8) | p[3]);
+  /* packet_id 0 is reserved for PA signaling, never MPU media */
+  if (packet_id == 0U && type == QLINQ_VPN_MMTP_TYPE_MPU)
+    return false;
+  out->ver = ver;
+  out->type = type;
+  out->has_counter = has_counter;
+  out->rap = rap;
+  out->packet_id = packet_id;
+  out->ts = ((uint32_t)p[4] << 24) | ((uint32_t)p[5] << 16) |
+            ((uint32_t)p[6] << 8) | (uint32_t)p[7];
+  out->seq = ((uint32_t)p[8] << 24) | ((uint32_t)p[9] << 16) |
+             ((uint32_t)p[10] << 8) | (uint32_t)p[11];
+  out->counter = has_counter
+                     ? (((uint32_t)p[12] << 24) | ((uint32_t)p[13] << 16) |
+                        ((uint32_t)p[14] << 8) | (uint32_t)p[15])
+                     : 0U;
+  return true;
+}
+
 static void note_rx_media_packet(qlinq_vpn_runtime_t *rt, const uint8_t *pkt,
                                  size_t ip_len) {
   qlinq_vpn_udp_info_t udp;
@@ -1323,9 +1405,17 @@ static void note_rx_media_packet(qlinq_vpn_runtime_t *rt, const uint8_t *pkt,
       is_excluded_auto_media_port(udp.dst_port))
     return;
   parsed_rtp_hdr_t rtp;
+  parsed_mmtp_hdr_t mmtp;
   bool dscp_audio = false;
-  if (!parse_rtp_or_srtp_header(udp.payload, udp.payload_len, &rtp) &&
-      !dscp_media_profile(udp.dscp, &dscp_audio))
+  uint8_t proto_mask = 0U;
+  if (parse_rtp_or_srtp_header(udp.payload, udp.payload_len, &rtp))
+    proto_mask |= QLINQ_VPN_RX_PEER_RTP;
+  if (parse_mmtp_header(udp.payload, udp.payload_len, &mmtp) &&
+      mmtp.type != QLINQ_VPN_MMTP_TYPE_SIGNALING)
+    proto_mask |= QLINQ_VPN_RX_PEER_MMTP;
+  if (dscp_media_profile(udp.dscp, &dscp_audio))
+    proto_mask |= QLINQ_VPN_RX_PEER_RTP;
+  if (proto_mask == 0U)
     return;
 
   uint64_t now_ns = mono_ns();
@@ -1335,6 +1425,7 @@ static void note_rx_media_packet(qlinq_vpn_runtime_t *rt, const uint8_t *pkt,
   for (size_t i = 0; i < QLINQ_VPN_RX_MEDIA_PEERS; i++) {
     qlinq_vpn_rx_media_peer_t *p = &rt->rx_media_peers[i];
     if (p->active && p->bi_tuple_hash == udp.bi_tuple_hash) {
+      p->proto_mask |= proto_mask;
       p->bi_even_tuple_hash = udp.bi_even_tuple_hash;
       p->bi_ip_hash = udp.bi_ip_hash;
       p->local_rtcp_port = local_rtcp;
@@ -1351,6 +1442,7 @@ static void note_rx_media_packet(qlinq_vpn_runtime_t *rt, const uint8_t *pkt,
   }
   qlinq_vpn_rx_media_peer_t *dst = &rt->rx_media_peers[pick];
   dst->active = true;
+  dst->proto_mask = proto_mask;
   dst->local_rtcp_port = local_rtcp;
   dst->remote_rtcp_port = remote_rtcp;
   dst->bi_tuple_hash = udp.bi_tuple_hash;
@@ -1382,7 +1474,7 @@ static bool has_promoted_rtp_peer(const qlinq_vpn_runtime_t *rt,
   for (size_t s = 0; s < QLINQ_VPN_MEDIA_FLOW_SETS; s++) {
     for (size_t w = 0; w < QLINQ_VPN_MEDIA_FLOW_WAYS; w++) {
       const qlinq_vpn_media_flow_t *e = &rt->media_flows[s][w];
-      if (!e->active || !e->promoted)
+      if (!e->active || !e->promoted || e->proto != QLINQ_VPN_MEDIA_PROTO_RTP)
         continue;
       if (now_ns > e->last_seen_ns &&
           now_ns - e->last_seen_ns > QLINQ_VPN_MEDIA_IDLE_MAX_NS)
@@ -1395,7 +1487,7 @@ static bool has_promoted_rtp_peer(const qlinq_vpn_runtime_t *rt,
   }
   for (size_t i = 0; i < QLINQ_VPN_RX_MEDIA_PEERS; i++) {
     const qlinq_vpn_rx_media_peer_t *p = &rt->rx_media_peers[i];
-    if (!p->active)
+    if (!p->active || (p->proto_mask & QLINQ_VPN_RX_PEER_RTP) == 0U)
       continue;
     if (now_ns > p->last_seen_ns &&
         now_ns - p->last_seen_ns > QLINQ_VPN_MEDIA_IDLE_MAX_NS)
@@ -1403,6 +1495,34 @@ static bool has_promoted_rtp_peer(const qlinq_vpn_runtime_t *rt,
     if (rtcp_matches_peer_tuple(udp, odd_port, p->bi_tuple_hash,
                                 p->bi_even_tuple_hash, p->bi_ip_hash,
                                 p->local_rtcp_port, p->remote_rtcp_port))
+      return true;
+  }
+  return false;
+}
+
+static bool has_promoted_mmtp_peer(const qlinq_vpn_runtime_t *rt,
+                                   const qlinq_vpn_udp_info_t *udp,
+                                   uint64_t now_ns) {
+  for (size_t s = 0; s < QLINQ_VPN_MEDIA_FLOW_SETS; s++) {
+    for (size_t w = 0; w < QLINQ_VPN_MEDIA_FLOW_WAYS; w++) {
+      const qlinq_vpn_media_flow_t *e = &rt->media_flows[s][w];
+      if (!e->active || !e->promoted || e->proto != QLINQ_VPN_MEDIA_PROTO_MMTP)
+        continue;
+      if (now_ns > e->last_seen_ns &&
+          now_ns - e->last_seen_ns > QLINQ_VPN_MEDIA_IDLE_MAX_NS)
+        continue;
+      if (e->bi_tuple_hash == udp->bi_tuple_hash)
+        return true;
+    }
+  }
+  for (size_t i = 0; i < QLINQ_VPN_RX_MEDIA_PEERS; i++) {
+    const qlinq_vpn_rx_media_peer_t *p = &rt->rx_media_peers[i];
+    if (!p->active || (p->proto_mask & QLINQ_VPN_RX_PEER_MMTP) == 0U)
+      continue;
+    if (now_ns > p->last_seen_ns &&
+        now_ns - p->last_seen_ns > QLINQ_VPN_MEDIA_IDLE_MAX_NS)
+      continue;
+    if (p->bi_tuple_hash == udp->bi_tuple_hash)
       return true;
   }
   return false;
@@ -1482,48 +1602,56 @@ static void update_media_flow_signals(qlinq_vpn_media_flow_t *e,
   e->is_video = evaluate_rtp_flow_is_video(e, rtp->ts, now_ns);
 }
 
+static qlinq_vpn_media_flow_t *
+find_or_alloc_media_flow_slot(qlinq_vpn_runtime_t *rt, uint8_t proto,
+                              uint32_t tuple_hash, uint32_t stream_id,
+                              uint64_t now_ns, bool *out_created) {
+  size_t set = (size_t)((tuple_hash ^ (stream_id * 0x9e3779b1U) ^
+                         ((uint32_t)proto * 0x85ebca6bU)) &
+                        (QLINQ_VPN_MEDIA_FLOW_SETS - 1U));
+  qlinq_vpn_media_flow_t *ways = rt->media_flows[set];
+  for (size_t w = 0; w < QLINQ_VPN_MEDIA_FLOW_WAYS; w++) {
+    if (ways[w].active && ways[w].proto == proto &&
+        ways[w].tuple_hash == tuple_hash && ways[w].ssrc == stream_id) {
+      *out_created = false;
+      return &ways[w];
+    }
+  }
+  /* prefer inactive/expired slots, then unpromoted LRU, then global LRU */
+  size_t pick = 0;
+  for (size_t w = 0; w < QLINQ_VPN_MEDIA_FLOW_WAYS; w++) {
+    if (!ways[w].active ||
+        (now_ns > ways[w].last_seen_ns &&
+         now_ns - ways[w].last_seen_ns > QLINQ_VPN_MEDIA_IDLE_MAX_NS)) {
+      *out_created = true;
+      return &ways[w];
+    }
+  }
+  bool found_unprom = false;
+  for (size_t w = 0; w < QLINQ_VPN_MEDIA_FLOW_WAYS; w++) {
+    if (!ways[w].promoted) {
+      if (!found_unprom || ways[w].last_seen_ns < ways[pick].last_seen_ns) {
+        pick = w;
+        found_unprom = true;
+      }
+    } else if (!found_unprom &&
+               ways[w].last_seen_ns < ways[pick].last_seen_ns) {
+      pick = w;
+    }
+  }
+  *out_created = true;
+  return &ways[pick];
+}
+
 static bool track_rtp_media_flow(qlinq_vpn_runtime_t *rt,
                                  const qlinq_vpn_udp_info_t *udp,
                                  const parsed_rtp_hdr_t *rtp, uint64_t now_ns,
                                  bool *out_is_video) {
-  size_t set = (size_t)((udp->five_tuple_hash ^ (rtp->ssrc * 0x9e3779b1U)) &
-                        (QLINQ_VPN_MEDIA_FLOW_SETS - 1U));
-  qlinq_vpn_media_flow_t *ways = rt->media_flows[set];
-  qlinq_vpn_media_flow_t *e = NULL;
-  for (size_t w = 0; w < QLINQ_VPN_MEDIA_FLOW_WAYS; w++) {
-    if (ways[w].active && ways[w].tuple_hash == udp->five_tuple_hash &&
-        ways[w].ssrc == rtp->ssrc) {
-      e = &ways[w];
-      break;
-    }
-  }
-  if (!e) {
-    /* prefer inactive/expired slots, then unpromoted LRU, then global LRU */
-    size_t pick = 0;
-    for (size_t w = 0; w < QLINQ_VPN_MEDIA_FLOW_WAYS; w++) {
-      if (!ways[w].active ||
-          (now_ns > ways[w].last_seen_ns &&
-           now_ns - ways[w].last_seen_ns > QLINQ_VPN_MEDIA_IDLE_MAX_NS)) {
-        pick = w;
-        e = &ways[pick];
-        break;
-      }
-    }
-    if (!e) {
-      bool found_unprom = false;
-      for (size_t w = 0; w < QLINQ_VPN_MEDIA_FLOW_WAYS; w++) {
-        if (!ways[w].promoted) {
-          if (!found_unprom || ways[w].last_seen_ns < ways[pick].last_seen_ns) {
-            pick = w;
-            found_unprom = true;
-          }
-        } else if (!found_unprom &&
-                   ways[w].last_seen_ns < ways[pick].last_seen_ns) {
-          pick = w;
-        }
-      }
-      e = &ways[pick];
-    }
+  bool created = false;
+  qlinq_vpn_media_flow_t *e = find_or_alloc_media_flow_slot(
+      rt, QLINQ_VPN_MEDIA_PROTO_RTP, udp->five_tuple_hash, rtp->ssrc, now_ns,
+      &created);
+  if (created) {
     init_media_flow_slot(e, udp, rtp, now_ns);
     return false;
   }
@@ -1534,7 +1662,7 @@ static bool track_rtp_media_flow(qlinq_vpn_runtime_t *rt,
     return false;
   }
 
-  uint16_t dseq = (uint16_t)(rtp->seq - e->last_seq);
+  uint16_t dseq = (uint16_t)(rtp->seq - (uint16_t)e->last_seq);
   int32_t dts = (int32_t)(rtp->ts - e->last_ts);
   if (!e->promoted) {
     bool within_warmup =
@@ -1569,7 +1697,7 @@ static bool track_rtp_media_flow(qlinq_vpn_runtime_t *rt,
 
   /* maintain promoted SSRC across minor reordering; demote on sustained drift
    */
-  uint16_t back = (uint16_t)(e->last_seq - rtp->seq);
+  uint16_t back = (uint16_t)((uint16_t)e->last_seq - rtp->seq);
   bool fwd_ok = dseq >= 1U && dseq <= 64U && dts >= -90000 && dts <= 360000;
   bool reord_ok = back >= 1U && back <= 32U && dts >= -360000 && dts <= 90000;
   if (!fwd_ok && !reord_ok) {
@@ -1592,6 +1720,124 @@ static bool track_rtp_media_flow(qlinq_vpn_runtime_t *rt,
       e->max_payload_bytes = (uint32_t)udp->payload_len;
     e->is_video = evaluate_rtp_flow_is_video(e, e->last_ts, now_ns);
   }
+  *out_is_video = e->is_video;
+  return true;
+}
+
+static void init_mmtp_flow_slot(qlinq_vpn_media_flow_t *e,
+                                const qlinq_vpn_udp_info_t *udp,
+                                const parsed_mmtp_hdr_t *mmtp, uint8_t meta,
+                                uint64_t now_ns) {
+  memset(e, 0, sizeof(*e));
+  e->active = true;
+  e->proto = QLINQ_VPN_MEDIA_PROTO_MMTP;
+  e->pt = meta;
+  e->valid_streak = 1U;
+  e->last_seq = mmtp->seq;
+  e->last_counter = mmtp->counter;
+  e->init_ts = mmtp->ts;
+  e->last_ts = mmtp->ts;
+  e->ssrc = (uint32_t)mmtp->packet_id;
+  e->tuple_hash = udp->five_tuple_hash;
+  e->bi_tuple_hash = udp->bi_tuple_hash;
+  e->bi_even_tuple_hash = udp->bi_even_tuple_hash;
+  e->bi_ip_hash = udp->bi_ip_hash;
+  e->max_payload_bytes = (uint32_t)udp->payload_len;
+  e->is_video = udp->payload_len > 400U;
+  e->init_ns = now_ns;
+  e->last_seen_ns = now_ns;
+}
+
+static bool track_mmtp_media_flow(qlinq_vpn_runtime_t *rt,
+                                  const qlinq_vpn_udp_info_t *udp,
+                                  const parsed_mmtp_hdr_t *mmtp,
+                                  uint64_t now_ns, bool *out_is_video) {
+  uint8_t meta = (uint8_t)((mmtp->ver << 4) | (mmtp->has_counter ? 0x08U : 0U) |
+                           mmtp->type);
+  bool created = false;
+  qlinq_vpn_media_flow_t *e = find_or_alloc_media_flow_slot(
+      rt, QLINQ_VPN_MEDIA_PROTO_MMTP, udp->five_tuple_hash,
+      (uint32_t)mmtp->packet_id, now_ns, &created);
+  if (created) {
+    init_mmtp_flow_slot(e, udp, mmtp, meta, now_ns);
+    return false;
+  }
+
+  if (now_ns > e->last_seen_ns &&
+      now_ns - e->last_seen_ns > QLINQ_VPN_MEDIA_IDLE_MAX_NS) {
+    init_mmtp_flow_slot(e, udp, mmtp, meta, now_ns);
+    return false;
+  }
+
+  uint32_t dseq = mmtp->seq - e->last_seq;
+  int32_t dts = (int32_t)(mmtp->ts - e->last_ts);
+  uint32_t dcnt = mmtp->counter - e->last_counter;
+  if (!e->promoted) {
+    bool within_warmup =
+        now_ns <= e->last_seen_ns ||
+        now_ns - e->last_seen_ns <= QLINQ_VPN_MEDIA_WARMUP_MAX_NS;
+    bool meta_ok = meta == e->pt;
+    bool seq_ok = dseq >= 1U && dseq <= 16U;
+    bool cnt_ok = !mmtp->has_counter || (dcnt >= dseq && dcnt <= 1024U);
+    /* NTP short-format delivery timestamp: 65536 ticks/s, 0 within burst */
+    bool ts_ok = dts == 0 || (dts >= 4 && dts <= 131072);
+    if (!within_warmup || !meta_ok || !seq_ok || !cnt_ok || !ts_ok) {
+      init_mmtp_flow_slot(e, udp, mmtp, meta, now_ns);
+      return false;
+    }
+    if ((int32_t)(mmtp->ts - e->init_ts) >= 16)
+      e->saw_ts_advance = true;
+    if ((uint32_t)udp->payload_len > e->max_payload_bytes)
+      e->max_payload_bytes = (uint32_t)udp->payload_len;
+    if (dts == 0)
+      e->saw_same_ts_burst = true;
+    e->is_video = e->max_payload_bytes > 400U || e->saw_same_ts_burst;
+    e->last_seq = mmtp->seq;
+    e->last_counter = mmtp->counter;
+    e->last_ts = mmtp->ts;
+    e->last_seen_ns = now_ns;
+    if (e->valid_streak < UINT8_MAX)
+      e->valid_streak++;
+    if (e->valid_streak >= QLINQ_VPN_MEDIA_WARMUP_PKTS && e->saw_ts_advance) {
+      e->promoted = true;
+      rt->media_flows_detected++;
+      *out_is_video = e->is_video;
+      return true;
+    }
+    return false;
+  }
+
+  /* maintain promoted packet_id across minor reordering; demote on drift */
+  uint32_t back = e->last_seq - mmtp->seq;
+  uint32_t cback = e->last_counter - mmtp->counter;
+  bool meta_ok = meta == e->pt;
+  bool fwd_ok = meta_ok && dseq >= 1U && dseq <= 64U && dts >= 0 &&
+                dts <= 327680 &&
+                (!mmtp->has_counter || (dcnt >= dseq && dcnt <= 4096U));
+  bool reord_ok = meta_ok && back >= 1U && back <= 32U && dts >= -327680 &&
+                  dts <= 0 &&
+                  (!mmtp->has_counter || (cback >= back && cback <= 4096U));
+  if (!fwd_ok && !reord_ok) {
+    e->bad_streak++;
+    if (e->bad_streak >= 8U) {
+      init_mmtp_flow_slot(e, udp, mmtp, meta, now_ns);
+      return false;
+    }
+    *out_is_video = e->is_video;
+    return true;
+  }
+  e->bad_streak = 0U;
+  e->last_seen_ns = now_ns;
+  if ((uint32_t)udp->payload_len > e->max_payload_bytes)
+    e->max_payload_bytes = (uint32_t)udp->payload_len;
+  if (fwd_ok) {
+    if (dts == 0)
+      e->saw_same_ts_burst = true;
+    e->last_seq = mmtp->seq;
+    e->last_counter = mmtp->counter;
+    e->last_ts = mmtp->ts;
+  }
+  e->is_video = e->max_payload_bytes > 400U || e->saw_same_ts_burst;
   *out_is_video = e->is_video;
   return true;
 }
@@ -1647,26 +1893,42 @@ static void classify_tx_media_packet(qlinq_vpn_runtime_t *rt,
     return;
   }
 
-  /* 2. update stateful (5-tuple, SSRC) RTP/SRTP tracker */
-  bool rtp_promoted = false;
-  bool rtp_is_video = false;
+  /* 2. update stateful (5-tuple, SSRC/packet_id) RTP/SRTP or MMTP tracker */
+  bool flow_promoted = false;
+  bool flow_is_video = false;
+  bool flow_keyframe = false;
   parsed_rtp_hdr_t rtp;
+  parsed_mmtp_hdr_t mmtp;
   if (parse_rtp_or_srtp_header(udp.payload, udp.payload_len, &rtp)) {
-    rtp_promoted =
-        track_rtp_media_flow(rt, &udp, &rtp, ingress_ns, &rtp_is_video);
+    flow_promoted =
+        track_rtp_media_flow(rt, &udp, &rtp, ingress_ns, &flow_is_video);
+  } else if (parse_mmtp_header(udp.payload, udp.payload_len, &mmtp)) {
+    if (mmtp.type == QLINQ_VPN_MMTP_TYPE_SIGNALING) {
+      if (has_promoted_mmtp_peer(rt, &udp, ingress_ns)) {
+        apply_media_budget(audio_ms, ingress_ns, out_mode, out_expires_ns);
+        *out_priority = 2U;
+        *out_keyframe = true;
+        rt->media_packets_promoted++;
+        return;
+      }
+    } else {
+      flow_promoted =
+          track_mmtp_media_flow(rt, &udp, &mmtp, ingress_ns, &flow_is_video);
+      flow_keyframe = flow_promoted && mmtp.rap;
+    }
   }
 
   /* 3. voice/video DSCP promotes independent of payload bytes or warmup */
   bool dscp_is_audio = false;
   bool have_dscp = dscp_media_profile(udp.dscp, &dscp_is_audio);
-  if (!rtp_promoted && !have_dscp)
+  if (!flow_promoted && !have_dscp)
     return;
 
-  bool is_audio = have_dscp ? dscp_is_audio : !rtp_is_video;
+  bool is_audio = have_dscp ? dscp_is_audio : !flow_is_video;
   uint32_t budget_ms = is_audio ? audio_ms : video_ms;
   apply_media_budget(budget_ms, ingress_ns, out_mode, out_expires_ns);
   *out_priority = is_audio ? 2U : 1U;
-  *out_keyframe = is_audio;
+  *out_keyframe = is_audio || flow_keyframe;
   rt->media_packets_promoted++;
 }
 
