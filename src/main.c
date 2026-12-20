@@ -34,8 +34,8 @@ static void usage(FILE *out, const char *prog) {
       "  -p, --multipath                                    enable multipath "
       "(default)\n"
       "      --no-multipath                                 disable multipath\n"
-      "  -u, --uplink <ifname>                              allow uplink "
-      "interface (repeatable)\n"
+      "  -u, --uplink <ifname>[:prio=<N>][:cap=<rate>]      allow uplink "
+      "(repeatable; cap in bit/s, e.g. 500K, 10M, 1G)\n"
       "  -c, --cc <bbr|cubic|reno|pico>                     congestion control "
       "(default: bbr)\n"
       "  -q, --pq <classical|prefer-hybrid|require-hybrid>  TLS key exchange "
@@ -46,6 +46,10 @@ static void usage(FILE *out, const char *prog) {
       "telemetry as JSON\n"
       "      --media-lane                                   enable coded "
       "RTP/SRTP/MMTP/DSCP media lane (--mode auto)\n"
+      "      --media-audio-deadline-ms <1..60000>           audio repair "
+      "deadline (default: 40)\n"
+      "      --media-video-deadline-ms <1..60000>           video repair "
+      "deadline (default: 65)\n"
       "      --no-routes                                    create TUN without "
       "altering OS routes\n",
       prog, prog, prog, prog, prog);
@@ -71,6 +75,85 @@ static bool copy_argument(char *out, size_t cap, const char *value) {
     return false;
   }
   memcpy(out, value, strlen(value) + 1U);
+  return true;
+}
+
+static bool parse_rate_bps_to_bytes_per_sec(const char *s, uint64_t *out) {
+  if (!s || !*s || *s < '0' || *s > '9')
+    return false;
+  char *end = NULL;
+  errno = 0;
+  unsigned long long val = strtoull(s, &end, 10);
+  if (errno || end == s)
+    return false;
+  uint64_t mult = 1ULL;
+  if (*end == '\0') {
+    mult = 1ULL;
+  } else if (strcmp(end, "K") == 0 || strcmp(end, "k") == 0) {
+    mult = 1000ULL;
+  } else if (strcmp(end, "M") == 0 || strcmp(end, "m") == 0) {
+    mult = 1000000ULL;
+  } else if (strcmp(end, "G") == 0 || strcmp(end, "g") == 0) {
+    mult = 1000000000ULL;
+  } else {
+    return false;
+  }
+  if (val > UINT64_MAX / mult)
+    return false;
+  uint64_t bits = (uint64_t)val * mult;
+  *out = bits == 0ULL ? 0ULL : (bits < 8ULL ? 1ULL : bits / 8ULL);
+  return true;
+}
+
+static bool parse_uplink_spec(const char *spec, char ifname_out[32],
+                              uint32_t *priority_out,
+                              uint64_t *max_bytes_per_sec_out) {
+  if (!spec || !*spec || !ifname_out)
+    return false;
+  uint32_t prio = 0;
+  uint64_t cap = 0;
+  bool has_prio = false;
+  bool has_cap = false;
+
+  const char *colon = strchr(spec, ':');
+  size_t if_len = colon ? (size_t)(colon - spec) : strlen(spec);
+  if (if_len == 0 || if_len >= 32U)
+    return false;
+  memcpy(ifname_out, spec, if_len);
+  ifname_out[if_len] = '\0';
+
+  const char *p = colon ? colon + 1 : NULL;
+  while (p && *p) {
+    const char *next = strchr(p, ':');
+    size_t tok_len = next ? (size_t)(next - p) : strlen(p);
+    if (tok_len == 0 || tok_len >= 64U)
+      return false;
+    char tok[64];
+    memcpy(tok, p, tok_len);
+    tok[tok_len] = '\0';
+    char *eq = strchr(tok, '=');
+    if (!eq || eq == tok || !eq[1])
+      return false;
+    *eq = '\0';
+    const char *k = tok;
+    const char *v = eq + 1;
+    if (strcmp(k, "prio") == 0) {
+      unsigned long pv = 0;
+      if (has_prio || !parse_unsigned(v, 0, 1000, &pv))
+        return false;
+      prio = (uint32_t)pv;
+      has_prio = true;
+    } else if (strcmp(k, "cap") == 0) {
+      if (has_cap || !parse_rate_bps_to_bytes_per_sec(v, &cap))
+        return false;
+      has_cap = true;
+    } else {
+      return false;
+    }
+    p = next ? next + 1 : NULL;
+  }
+  *priority_out = prio;
+  *max_bytes_per_sec_out = cap;
   return true;
 }
 
@@ -239,6 +322,8 @@ int main(int argc, char **argv) {
   bool opt_multipath = true;
   bool opt_routes = true;
   bool opt_media_lane = false;
+  uint32_t opt_media_audio_deadline_ms = 0;
+  uint32_t opt_media_video_deadline_ms = 0;
   const char *opt_uplinks[QLINQ_VPN_MAX_UPLINKS];
   size_t opt_uplink_count = 0;
 
@@ -253,6 +338,30 @@ int main(int argc, char **argv) {
       opt_routes = false;
     } else if (strcmp(a, "--media-lane") == 0) {
       opt_media_lane = true;
+    } else if (strcmp(a, "--media-audio-deadline-ms") == 0) {
+      if (idx >= argc) {
+        fprintf(stderr, "qlinq-vpn: missing --media-audio-deadline-ms value\n");
+        return 1;
+      }
+      unsigned long ms;
+      if (!parse_unsigned(argv[idx++], 1, 60000, &ms)) {
+        fprintf(stderr,
+                "qlinq-vpn: --media-audio-deadline-ms must be 1..60000\n");
+        return 1;
+      }
+      opt_media_audio_deadline_ms = (uint32_t)ms;
+    } else if (strcmp(a, "--media-video-deadline-ms") == 0) {
+      if (idx >= argc) {
+        fprintf(stderr, "qlinq-vpn: missing --media-video-deadline-ms value\n");
+        return 1;
+      }
+      unsigned long ms;
+      if (!parse_unsigned(argv[idx++], 1, 60000, &ms)) {
+        fprintf(stderr,
+                "qlinq-vpn: --media-video-deadline-ms must be 1..60000\n");
+        return 1;
+      }
+      opt_media_video_deadline_ms = (uint32_t)ms;
     } else if (strcmp(a, "--stats-json") == 0) {
       opt_stats_json = true;
       if (opt_stats_ms == 0)
@@ -342,6 +451,8 @@ int main(int argc, char **argv) {
   cfg.mtu = opt_mtu;
   cfg.multipath = opt_multipath;
   cfg.auto_media_lane = opt_media_lane;
+  cfg.media_audio_budget_ms = opt_media_audio_deadline_ms;
+  cfg.media_video_budget_ms = opt_media_video_deadline_ms;
   cfg.configure_os_network = opt_routes;
   cfg.state_cb = state_logger;
   if (opt_stats_ms > 0) {
@@ -350,8 +461,13 @@ int main(int argc, char **argv) {
     cfg.stats_user_data = &opt_stats_json;
   }
   for (size_t i = 0; i < opt_uplink_count; i++) {
-    if (!copy_argument(cfg.uplinks[i], sizeof(cfg.uplinks[i]), opt_uplinks[i]))
+    if (!parse_uplink_spec(opt_uplinks[i], cfg.uplinks[i],
+                           &cfg.uplink_priorities[i],
+                           &cfg.uplink_max_bytes_per_sec[i])) {
+      fprintf(stderr, "qlinq-vpn: invalid --uplink spec '%s'\n",
+              opt_uplinks[i]);
       return 1;
+    }
   }
   cfg.uplink_count = opt_uplink_count;
 

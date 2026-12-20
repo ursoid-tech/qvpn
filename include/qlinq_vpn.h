@@ -152,6 +152,8 @@ typedef struct {
   qlinq_vpn_pq_t pq;
   bool multipath;
   char uplinks[QLINQ_VPN_MAX_UPLINKS][32];
+  uint32_t uplink_priorities[QLINQ_VPN_MAX_UPLINKS];
+  uint64_t uplink_max_bytes_per_sec[QLINQ_VPN_MAX_UPLINKS];
   size_t uplink_count;
   bool auto_media_lane;
   uint32_t media_audio_budget_ms;

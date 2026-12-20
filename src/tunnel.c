@@ -626,6 +626,32 @@ static bool bind_socket_to_if(qlinq_vpn_runtime_t *rt, int fd, int family,
 #endif
 }
 
+static bool resolve_ifname_for_addr(const struct sockaddr *addr,
+                                    char ifname_out[IFNAMSIZ]) {
+  if (!addr || !ifname_out)
+    return false;
+  ifname_out[0] = '\0';
+  if (transport_address_is_wildcard(addr))
+    return false;
+  struct ifaddrs *ifa = NULL;
+  if (getifaddrs(&ifa) != 0 || !ifa)
+    return false;
+  bool found = false;
+  for (const struct ifaddrs *it = ifa; it; it = it->ifa_next) {
+    if (!it->ifa_addr || !it->ifa_name || (it->ifa_flags & IFF_UP) == 0 ||
+        (it->ifa_flags & IFF_LOOPBACK) != 0)
+      continue;
+    if (transport_address_equal(it->ifa_addr, addr)) {
+      snprintf(ifname_out, IFNAMSIZ, "%.*s", (int)(IFNAMSIZ - 1U),
+               it->ifa_name);
+      found = true;
+      break;
+    }
+  }
+  freeifaddrs(ifa);
+  return found;
+}
+
 static bool host_open(void *ctx, transport_drive_path_t *path) {
   qlinq_vpn_runtime_t *rt = ctx;
   if (rt->socket_count >= TRANSPORT_MAX_PATHS)
@@ -739,6 +765,21 @@ static bool host_open(void *ctx, transport_drive_path_t *path) {
   if (!qlinq_vpn_os_set_nonblocking(fd)) {
     close(fd);
     return false;
+  }
+  /* tag the primary socket with its actual egress interface so named uplink
+   * policies apply cleanly for both wildcard and explicit bind addresses */
+  if (!path->interface_name[0] && !rt->is_loopback_peer) {
+    if (transport_address_is_wildcard((const struct sockaddr *)&path->local)) {
+      if (rt->default_ifname[0])
+        snprintf(path->interface_name, sizeof(path->interface_name), "%s",
+                 rt->default_ifname);
+    } else {
+      char resolved_if[IFNAMSIZ];
+      if (resolve_ifname_for_addr((const struct sockaddr *)&path->local,
+                                  resolved_if))
+        snprintf(path->interface_name, sizeof(path->interface_name), "%s",
+                 resolved_if);
+    }
   }
 
   transport_udp_gro_t *gro = transport_udp_gro_create(fd);
@@ -1019,6 +1060,18 @@ discovered_contains_ifname_family(const qlinq_vpn_discovered_iface_t *list,
   return false;
 }
 
+static bool is_wildcard_bind_spec(const char *s) {
+  if (!s || !*s || strcmp(s, "auto") == 0)
+    return true;
+  struct in_addr v4;
+  if (inet_pton(AF_INET, s, &v4) == 1)
+    return v4.s_addr == htonl(INADDR_ANY);
+  struct in6_addr v6;
+  if (inet_pton(AF_INET6, s, &v6) == 1)
+    return IN6_IS_ADDR_UNSPECIFIED(&v6) != 0;
+  return false;
+}
+
 /* query kernel FIB for the wildcard socket's live source IP and interface */
 static bool probe_primary_egress(qlinq_vpn_runtime_t *rt,
                                  const struct ifaddrs *ifa,
@@ -1027,8 +1080,7 @@ static bool probe_primary_egress(qlinq_vpn_runtime_t *rt,
   if (ifname_out)
     ifname_out[0] = '\0';
   if (!rt || rt->cfg->role != QLINQ_VPN_ROLE_CLIENT || rt->is_loopback_peer ||
-      rt->remote_addr_len == 0 ||
-      (rt->cfg->bind_ip[0] && strcmp(rt->cfg->bind_ip, "auto") != 0))
+      rt->remote_addr_len == 0 || !is_wildcard_bind_spec(rt->cfg->bind_ip))
     return false;
 
   int fd = socket(rt->remote_addr.ss_family, SOCK_DGRAM, 0);
@@ -1116,12 +1168,37 @@ static bool probe_primary_egress(qlinq_vpn_runtime_t *rt,
   return false;
 }
 
+static void sync_primary_socket_ifname(qlinq_vpn_runtime_t *rt,
+                                       const char *prev_ifname) {
+  if (rt->transport && rt->socket_count > 0 && rt->default_ifname[0] &&
+      strcmp(prev_ifname, rt->default_ifname) != 0 &&
+      is_wildcard_bind_spec(rt->cfg->bind_ip)) {
+    qlinq_uplink_policy_t sp = {0};
+    const qlinq_uplink_policy_t *sp_ptr = NULL;
+    if (!rt->cfg->multipath && rt->cfg->uplink_count > 0) {
+      for (size_t i = 0; i < rt->cfg->uplink_count; i++) {
+        if (strcmp(rt->cfg->uplinks[i], rt->default_ifname) == 0) {
+          sp.priority = rt->cfg->uplink_priorities[i];
+          sp.max_bytes_per_second = rt->cfg->uplink_max_bytes_per_sec[i];
+          break;
+        }
+      }
+      sp_ptr = &sp;
+    }
+    (void)transport_drive_update_path_interface(
+        rt->transport, rt->sockets[0].id, rt->default_ifname, sp_ptr);
+  }
+}
+
 static void refresh_primary_egress_label(qlinq_vpn_runtime_t *rt) {
+  char prev_ifname[IFNAMSIZ];
+  snprintf(prev_ifname, sizeof(prev_ifname), "%s", rt->default_ifname);
   struct ifaddrs *ifa = NULL;
   if (getifaddrs(&ifa) != 0 || !ifa)
     return;
   (void)probe_primary_egress(rt, ifa, NULL, NULL);
   freeifaddrs(ifa);
+  sync_primary_socket_ifname(rt, prev_ifname);
 }
 
 /* diff successive interface scans and retire vanished paths before additions */
@@ -1150,11 +1227,14 @@ static void discover_multipath_interfaces(qlinq_vpn_runtime_t *rt) {
     if (getifaddrs(&ifa) != 0 || !ifa)
       return;
 
+    char prev_ifname[IFNAMSIZ];
+    snprintf(prev_ifname, sizeof(prev_ifname), "%s", rt->default_ifname);
     struct sockaddr_storage primary_addr;
     memset(&primary_addr, 0, sizeof(primary_addr));
     char primary_ifname[IFNAMSIZ];
     bool has_primary =
         probe_primary_egress(rt, ifa, &primary_addr, primary_ifname);
+    sync_primary_socket_ifname(rt, prev_ifname);
 
     for (struct ifaddrs *it = ifa; it && curr_count < MAX_DISCOVERED_IFACES;
          it = it->ifa_next) {
@@ -1992,29 +2072,8 @@ static uint16_t effective_tcp_mss_mtu(const qlinq_vpn_runtime_t *rt) {
   return mtu;
 }
 
-static void deliver_inner_packet(qlinq_vpn_runtime_t *rt, const uint8_t *raw,
-                                 size_t raw_len, uint64_t playout_expires_ns,
-                                 bool from_media_lane) {
-  if (!raw || raw_len == 0 || raw_len > QLINQ_VPN_MAX_PACKET_SIZE) {
-    rt->dropped_packets++;
-    return;
-  }
-  uint8_t pkt[QLINQ_VPN_MAX_PACKET_SIZE];
-  memcpy(pkt, raw, raw_len);
-  size_t ip_len = qlinq_vpn_ip_packet_len(pkt, raw_len);
-  if (ip_len == 0) {
-    rt->dropped_packets++;
-    return;
-  }
-  if (rt->cfg->role == QLINQ_VPN_ROLE_SERVER &&
-      !server_source_allowed(rt, pkt, ip_len)) {
-    rt->dropped_packets++;
-    return;
-  }
-  if (from_media_lane)
-    note_rx_media_packet(rt, pkt, ip_len);
-  qlinq_vpn_clamp_tcp_mss(pkt, ip_len, effective_tcp_mss_mtu(rt));
-
+static void emit_inner_packet(qlinq_vpn_runtime_t *rt, const uint8_t *pkt,
+                              size_t ip_len, uint64_t playout_expires_ns) {
   if (playout_expires_ns != 0ULL && mono_ns() >= playout_expires_ns) {
     rt->rx_expired_in_tun_ring++;
     rt->dropped_packets++;
@@ -2064,6 +2123,32 @@ static void deliver_inner_packet(qlinq_vpn_runtime_t *rt, const uint8_t *raw,
     rt->rx_bytes += ip_len;
     rt->cfg->tun_output(pkt, ip_len, rt->cfg->tun_output_user_data);
   }
+}
+
+static void deliver_inner_packet(qlinq_vpn_runtime_t *rt, const uint8_t *raw,
+                                 size_t raw_len, uint64_t playout_expires_ns,
+                                 bool from_media_lane) {
+  if (!raw || raw_len == 0 || raw_len > QLINQ_VPN_MAX_PACKET_SIZE) {
+    rt->dropped_packets++;
+    return;
+  }
+  uint8_t pkt[QLINQ_VPN_MAX_PACKET_SIZE];
+  memcpy(pkt, raw, raw_len);
+  size_t ip_len = qlinq_vpn_ip_packet_len(pkt, raw_len);
+  if (ip_len == 0) {
+    rt->dropped_packets++;
+    return;
+  }
+  if (rt->cfg->role == QLINQ_VPN_ROLE_SERVER &&
+      !server_source_allowed(rt, pkt, ip_len)) {
+    rt->dropped_packets++;
+    return;
+  }
+  if (from_media_lane)
+    note_rx_media_packet(rt, pkt, ip_len);
+  qlinq_vpn_clamp_tcp_mss(pkt, ip_len, effective_tcp_mss_mtu(rt));
+
+  emit_inner_packet(rt, pkt, ip_len, playout_expires_ns);
 }
 
 static int authed_conn_slot(const qlinq_vpn_runtime_t *rt,
@@ -3008,18 +3093,18 @@ static void collect_stats_snapshot(qlinq_vpn_runtime_t *rt,
                    rt->default_ifname);
         else
           snprintf(dst->interface_name, sizeof(dst->interface_name), "primary");
-        if (!rt->is_loopback_peer && rt->primary_ip[0] &&
-            (strcmp(ps.local_address, "0.0.0.0") == 0 ||
-             strcmp(ps.local_address, "::") == 0)) {
-          snprintf(dst->local_address, sizeof(dst->local_address), "%s",
-                   rt->primary_ip);
-        }
       } else if (strcmp(ps.local_address, "127.0.0.1") == 0 ||
                  strcmp(ps.local_address, "::1") == 0) {
         snprintf(dst->interface_name, sizeof(dst->interface_name), "lo");
       } else {
         snprintf(dst->interface_name, sizeof(dst->interface_name), "%s",
                  ps.interface_name);
+      }
+      if (!rt->is_loopback_peer && rt->primary_ip[0] &&
+          (strcmp(ps.local_address, "0.0.0.0") == 0 ||
+           strcmp(ps.local_address, "::") == 0)) {
+        snprintf(dst->local_address, sizeof(dst->local_address), "%s",
+                 rt->primary_ip);
       }
 
       dst->tx_bytes = ps.bytes_sent;
@@ -3684,10 +3769,49 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
     tcfg.ep.limits.max_recovery_cache_bytes = 32U * 1024U * 1024U;
     tcfg.ep.limits.max_active_receive_objects_per_peer = 1024U;
   }
-  if (enable_mp) {
-    for (size_t i = 0; i < uplink_n; i++)
+  if (enable_mp && uplink_n > 0) {
+    for (size_t i = 0; i < uplink_n; i++) {
       tcfg.ep.path_interface_names[i] = uplink_ptrs[i];
+      tcfg.ep.uplink_policies[i].priority = cfg->uplink_priorities[i];
+      tcfg.ep.uplink_policies[i].max_bytes_per_second =
+          cfg->uplink_max_bytes_per_sec[i];
+    }
     tcfg.ep.path_interface_count = uplink_n;
+  } else if (!enable_mp && uplink_n > 0 && !is_loopback_bind &&
+             !rt->is_loopback_peer) {
+    /* keep path_interface_count == 0 so --no-multipath stays single-path,
+     * applying only the policy matching the sending socket's interface */
+    char primary_if[IFNAMSIZ] = {0};
+    if (is_wildcard_bind_spec(bind_host)) {
+      snprintf(primary_if, sizeof(primary_if), "%s", rt->default_ifname);
+    } else {
+      struct sockaddr_storage bind_ss = {0};
+      struct in_addr v4;
+      struct in6_addr v6;
+      if (inet_pton(AF_INET, bind_host, &v4) == 1) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&bind_ss;
+        sin->sin_family = AF_INET;
+        sin->sin_addr = v4;
+        (void)resolve_ifname_for_addr((const struct sockaddr *)&bind_ss,
+                                      primary_if);
+      } else if (inet_pton(AF_INET6, bind_host, &v6) == 1) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&bind_ss;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_addr = v6;
+        (void)resolve_ifname_for_addr((const struct sockaddr *)&bind_ss,
+                                      primary_if);
+      }
+    }
+    if (primary_if[0]) {
+      for (size_t i = 0; i < uplink_n; i++) {
+        if (strcmp(cfg->uplinks[i], primary_if) == 0) {
+          tcfg.ep.uplink_policies[0].priority = cfg->uplink_priorities[i];
+          tcfg.ep.uplink_policies[0].max_bytes_per_second =
+              cfg->uplink_max_bytes_per_sec[i];
+          break;
+        }
+      }
+    }
   }
 
   if (cfg->role == QLINQ_VPN_ROLE_CLIENT) {
@@ -3836,9 +3960,12 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
       cfg->stats_cb(&snap, cfg->stats_user_data);
       last_cb_ns = now;
     }
-    if (cfg->role == QLINQ_VPN_ROLE_CLIENT && cfg->multipath && !test_only &&
+    if (cfg->role == QLINQ_VPN_ROLE_CLIENT && !test_only &&
         now - last_ifscan_ns >= 5000000000ULL) {
-      discover_multipath_interfaces(rt);
+      if (cfg->multipath)
+        discover_multipath_interfaces(rt);
+      else if (cfg->uplink_count > 0 && !rt->is_loopback_peer)
+        refresh_primary_egress_label(rt);
       last_ifscan_ns = now;
     }
 

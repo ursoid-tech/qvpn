@@ -43,6 +43,12 @@ with tempfile.TemporaryDirectory(prefix="qvpn-cli-") as directory:
         (("-M", "fixedrate", "--media-lane", "test", str(key), "localhost"), "--media-lane requires --mode auto"),
         (("-M", "auto", "--media-udp", "5004:60", "test", str(key), "localhost"), "unknown option '--media-udp'"),
         (("-M", "auto", "--media-detect", "test", str(key), "localhost"), "unknown option '--media-detect'"),
+        (("-M", "auto", "--media-lane", "--media-audio-deadline-ms", "0", "test", str(key), "localhost"), "--media-audio-deadline-ms must be 1..60000"),
+        (("-M", "auto", "--media-lane", "--media-video-deadline-ms", "0", "test", str(key), "localhost"), "--media-video-deadline-ms must be 1..60000"),
+        (("-u", "wwan0:cap=bad", "test", str(key), "localhost"), "invalid --uplink spec"),
+        (("-u", "wwan0:priority=1", "test", str(key), "localhost"), "invalid --uplink spec"),
+        (("-u", "wwan0:max=10M", "test", str(key), "localhost"), "invalid --uplink spec"),
+        (("-u", "wwan0:prio=1:prio=2", "test", str(key), "localhost"), "invalid --uplink spec"),
     ]
 
     for cli_args, expected_err in invalid_media_cases:
@@ -51,9 +57,14 @@ with tempfile.TemporaryDirectory(prefix="qvpn-cli-") as directory:
         assert "failed to load 32-byte key" not in result.stderr, result.stderr
         assert expected_err in result.stderr, (cli_args, result.stderr)
 
-    # Valid --media-lane control must pass CLI parsing, key loading, and
-    # config_valid(), reaching host resolution.
-    result = run("-M", "auto", "--media-lane", "test", str(key), ":::")
+    # Valid --media-lane, per-media deadlines, and --uplink priority/cap specs
+    # must pass CLI parsing and config_valid().
+    result = run(
+        "-M", "auto", "--media-lane",
+        "--media-audio-deadline-ms", "55", "--media-video-deadline-ms", "220",
+        "-u", "wlan0:prio=0", "-u", "wwan0:prio=1:cap=10M",
+        "test", str(key), ":::",
+    )
     assert result.returncode != 0
     assert "cannot resolve server host" in result.stderr, result.stderr
 
