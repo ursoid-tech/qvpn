@@ -50,8 +50,11 @@ set(NANORQ_SRCS
 )
 
 set(QLINQ_ENGINE_SRCS
+  ${QLINQ_DIR}/src/common/qlinq.c
+  ${QLINQ_DIR}/src/common/qlinq_reorder.c
   ${QLINQ_DIR}/src/common/transport_flexicast.c
   ${QLINQ_DIR}/src/common/transport_flexicast_dispatch.c
+  ${QLINQ_DIR}/src/common/transport_flexicast_host.c
   ${QLINQ_DIR}/src/common/transport_scheduler.c
   ${QLINQ_DIR}/src/common/transport_repair_policy.c
   ${QLINQ_DIR}/src/common/transport_policy_scheduler.c
@@ -61,6 +64,7 @@ set(QLINQ_ENGINE_SRCS
   ${QLINQ_DIR}/src/common/transport_fec_state.c
   ${QLINQ_DIR}/src/common/transport_memory.c
   ${QLINQ_DIR}/src/common/transport_paths.c
+  ${QLINQ_DIR}/src/common/transport_poll_host.c
   ${QLINQ_DIR}/src/common/transport_probe.c
   ${QLINQ_DIR}/src/common/transport_protocol.c
   ${QLINQ_DIR}/src/common/transport_protocol_rx.c
@@ -84,6 +88,7 @@ set(QLINQ_ENGINE_SRCS
   ${QLINQ_DIR}/src/common/transport_quicly_sched.c
   ${QLINQ_DIR}/src/common/transport_quicly_api.c
   ${QLINQ_DIR}/src/common/transport_udp.c
+  ${QLINQ_DIR}/src/common/ifmon.c
   ${QLINQ_DIR}/src/common/fec.c
 )
 

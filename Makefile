@@ -21,16 +21,10 @@ else
 endif
 
 CFLAGS ?= -O2
-CFLAGS_COMMON := -Wall -Wextra -Wvla -std=c11 -g -D_GNU_SOURCE -D_DEFAULT_SOURCE \
-                 -DQUICLY_HAVE_FLEXICAST=1 -DQUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT=8
+CFLAGS_COMMON := -Wall -Wextra -Wvla -std=c11 -g -D_GNU_SOURCE -D_DEFAULT_SOURCE
 DEPFLAGS := -MD -MP
 SANITIZER_FLAGS := -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=pointer-overflow
-INCLUDES := -Iinclude -Isrc -I$(QLINQ_DIR)/src/common \
-            -I$(QLINQ_DIR)/deps/nanors -I$(QLINQ_DIR)/deps/nanorq/deps/obl \
-            -I$(QLINQ_DIR)/deps/nanorq/include -I$(QLINQ_DIR)/deps/nanorq/deps \
-            -isystem $(QLINQ_DIR)/deps/quicly/include \
-            -isystem $(QLINQ_DIR)/deps/quicly/deps/picotls/include \
-            -I$(QLINQ_DIR)/deps/quicly/deps/klib $(OPENSSL_CFLAGS)
+INCLUDES := -Iinclude -Isrc -I$(QLINQ_DIR)/src/common $(OPENSSL_CFLAGS)
 
 CORE_SRCS := src/crypto.c src/packet.c src/os.c src/tunnel.c
 CORE_OBJS := $(CORE_SRCS:.c=.o)
