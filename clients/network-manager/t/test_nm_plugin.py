@@ -64,11 +64,19 @@ def test_cli_keyfile_export(tmp):
         "--server", "203.0.113.10",
         "--key", key_path,
         "--mode", "auto",
+        "--uplinks", "wlan0:prio=0:cap=50M,wwan0:prio=10:cap=10M",
+        "--media-lane",
+        "--media-audio-deadline-ms", "35",
+        "--media-video-deadline-ms", "75",
         "--write-keyfile", auto_kf,
     ])
     cp_auto = configparser.ConfigParser(interpolation=None)
     cp_auto.read(auto_kf)
     assert cp_auto["vpn"]["mode"] == "auto"
+    assert cp_auto["vpn"]["uplinks"] == "wlan0:prio=0:cap=50M,wwan0:prio=10:cap=10M"
+    assert cp_auto["vpn"]["media-lane"] == "yes"
+    assert cp_auto["vpn"]["media-audio-deadline-ms"] == "35"
+    assert cp_auto["vpn"]["media-video-deadline-ms"] == "75"
     print("ok 1 - qlinq-vpn-nm genkey and .nmconnection keyfile export")
     return key_path, cp["vpn-secrets"]["key"]
 
@@ -92,11 +100,21 @@ def test_profile_safety(tmp, key_path):
                           ("--server", "host\nsetting=value"),
                           ("--server", "a" * 256),
                           ("--uplinks", "a,b,c,d,e"),
-                          ("--uplinks", "interface-name-too-long")):
+                          ("--uplinks", "interface-name-too-long"),
+                          ("--uplinks", "wlan0:prio=1001"),
+                          ("--uplinks", "wlan0:cap=10X"),
+                          ("--uplinks", "wlan0:bad=1"),
+                          ("--media-audio-deadline-ms", "0"),
+                          ("--media-video-deadline-ms", "60001")):
         output = os.path.join(tmp, "invalid.nmconnection")
         rc = subprocess.call(base + [option, value, "--write-keyfile", output],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         assert rc != 0 and not os.path.exists(output), (option, value)
+    bad_media = os.path.join(tmp, "bad-media.nmconnection")
+    rc = subprocess.call(base + ["--mode", "reliable", "--media-lane",
+                                 "--write-keyfile", bad_media],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert rc != 0 and not os.path.exists(bad_media), "media-lane requires auto mode"
     print("ok - safe profile export and strict argument validation")
 
 

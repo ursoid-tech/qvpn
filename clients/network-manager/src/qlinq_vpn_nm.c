@@ -37,8 +37,14 @@ static void usage(FILE *out, const char *prog) {
           "(default: reliable)\n"
           "  --multipath <on|off>                          multipath toggle "
           "(default: on)\n"
-          "  --uplinks <if1,if2>                           allowed uplink "
+          "  --uplinks <if1[:prio=N][:cap=R],...>          allowed uplink "
           "interfaces\n"
+          "  --media-lane                                  enable coded media "
+          "lane (--mode auto)\n"
+          "  --media-audio-deadline-ms <1..60000>          audio repair "
+          "deadline (default: 40)\n"
+          "  --media-video-deadline-ms <1..60000>          video repair "
+          "deadline (default: 65)\n"
           "  --mtu <1280..1500>                            tunnel MTU "
           "(default: 1380)\n"
           "  --local-ip <ipv4>                             local tunnel IP "
@@ -213,11 +219,18 @@ static int cmd_add(int argc, char **argv) {
   qlinq_vpn_pq_t pq = QLINQ_VPN_PQ_CLASSICAL;
   bool multipath = true;
   bool split_only = false;
+  bool media_lane = false;
+  uint32_t media_audio_deadline_ms = 0;
+  uint32_t media_video_deadline_ms = 0;
 
   for (int i = 3; i < argc; i++) {
     const char *a = argv[i];
     if (strcmp(a, "--split-only") == 0) {
       split_only = true;
+      continue;
+    }
+    if (strcmp(a, "--media-lane") == 0) {
+      media_lane = true;
       continue;
     }
     if (++i >= argc) {
@@ -283,6 +296,20 @@ static int cmd_add(int argc, char **argv) {
         fprintf(stderr, "qlinq-vpn-nm: invalid --pq '%s'\n", v);
         return 1;
       }
+    } else if (strcmp(a, "--media-audio-deadline-ms") == 0) {
+      if (!nm_parse_u32(v, 1, 60000, &media_audio_deadline_ms)) {
+        fprintf(stderr,
+                "qlinq-vpn-nm: --media-audio-deadline-ms must be 1..60000\n");
+        return 1;
+      }
+      media_lane = true;
+    } else if (strcmp(a, "--media-video-deadline-ms") == 0) {
+      if (!nm_parse_u32(v, 1, 60000, &media_video_deadline_ms)) {
+        fprintf(stderr,
+                "qlinq-vpn-nm: --media-video-deadline-ms must be 1..60000\n");
+        return 1;
+      }
+      media_lane = true;
     } else if (strcmp(a, "--write-keyfile") == 0) {
       keyfile_out = v;
     } else {
@@ -293,6 +320,11 @@ static int cmd_add(int argc, char **argv) {
 
   if (!server || !*server || !key_arg || !*key_arg) {
     fprintf(stderr, "qlinq-vpn-nm: --server and --key are required\n");
+    return 1;
+  }
+
+  if (media_lane && mode != QLINQ_VPN_MODE_AUTO) {
+    fprintf(stderr, "qlinq-vpn-nm: media lane options require --mode auto\n");
     return 1;
   }
 
@@ -335,6 +367,14 @@ static int cmd_add(int argc, char **argv) {
   g_key_file_set_string(profile, "vpn", "key-flags", "0");
   if (uplinks && *uplinks)
     g_key_file_set_string(profile, "vpn", "uplinks", uplinks);
+  if (media_lane)
+    g_key_file_set_string(profile, "vpn", "media-lane", "yes");
+  if (media_audio_deadline_ms > 0)
+    g_key_file_set_integer(profile, "vpn", "media-audio-deadline-ms",
+                           (gint)media_audio_deadline_ms);
+  if (media_video_deadline_ms > 0)
+    g_key_file_set_integer(profile, "vpn", "media-video-deadline-ms",
+                           (gint)media_video_deadline_ms);
   g_key_file_set_string(profile, "vpn-secrets", "key", key_b64);
   OPENSSL_cleanse(key_b64, sizeof(key_b64));
   g_key_file_set_string(profile, "ipv4", "method", "auto");
@@ -399,7 +439,10 @@ static void print_stats_human(const char *bus_owner, const char *json) {
   bool connected = strstr(json, "\"connected\":true") != NULL;
   uint64_t tx_pkts = 0, tx_bytes = 0, rx_pkts = 0, rx_bytes = 0;
   uint64_t fec_rec = 0, fec_dec = 0, fec_lost = 0, rtt = 0, active = 0;
-  uint64_t reconnects = 0;
+  uint64_t reconnects = 0, fec_pending = 0, adm_waits = 0;
+  uint64_t media_flows = 0, media_pkts = 0;
+  char tls_group[32] = {0};
+  bool tls_hybrid = strstr(json, "\"tls_hybrid\":true") != NULL;
   (void)json_find_u64(json, "tx_packets", &tx_pkts);
   (void)json_find_u64(json, "tx_bytes", &tx_bytes);
   (void)json_find_u64(json, "rx_packets", &rx_pkts);
@@ -407,9 +450,14 @@ static void print_stats_human(const char *bus_owner, const char *json) {
   (void)json_find_u64(json, "fec_recovered", &fec_rec);
   (void)json_find_u64(json, "fec_decoded", &fec_dec);
   (void)json_find_u64(json, "fec_lost", &fec_lost);
+  (void)json_find_u64(json, "fec_pending_objects", &fec_pending);
+  (void)json_find_u64(json, "datagram_admission_waits", &adm_waits);
+  (void)json_find_u64(json, "media_flows_detected", &media_flows);
+  (void)json_find_u64(json, "media_packets_promoted", &media_pkts);
   (void)json_find_u64(json, "reconnects", &reconnects);
   (void)json_find_u64(json, "rtt_ms", &rtt);
   (void)json_find_u64(json, "active_paths", &active);
+  (void)json_find_str(json, "tls_group", tls_group, sizeof(tls_group));
 
   char txb[32], rxb[32];
   fmt_human_bytes(tx_bytes, txb);
@@ -420,11 +468,20 @@ static void print_stats_human(const char *bus_owner, const char *json) {
                    : (reconnects > 0 ? "RECONNECTING" : "STARTING/IDLE"));
   printf("Active Paths: %llu  |  Min RTT: %llu ms\n",
          (unsigned long long)active, (unsigned long long)rtt);
+  if (tls_group[0])
+    printf("TLS Group:    %s%s\n", tls_group, tls_hybrid ? " (hybrid)" : "");
   printf("Traffic:      TX %s (%llu pkts)  |  RX %s (%llu pkts)\n", txb,
          (unsigned long long)tx_pkts, rxb, (unsigned long long)rx_pkts);
-  printf("FEC Objects:  %llu recovered (%llu decoded, %llu lost)\n",
+  printf("FEC Objects:  %llu recovered (%llu decoded, %llu lost",
          (unsigned long long)fec_rec, (unsigned long long)fec_dec,
          (unsigned long long)fec_lost);
+  if (fec_pending > 0 || adm_waits > 0)
+    printf(", %llu pending, %llu waits", (unsigned long long)fec_pending,
+           (unsigned long long)adm_waits);
+  printf(")\n");
+  if (media_flows > 0 || media_pkts > 0)
+    printf("Media Lane:   %llu flows, %llu packets promoted\n",
+           (unsigned long long)media_flows, (unsigned long long)media_pkts);
 
   const char *arr = strstr(json, "\"paths\":[");
   if (!arr)

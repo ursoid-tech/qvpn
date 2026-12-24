@@ -382,7 +382,7 @@ Java_io_sleepybishop_qlinqvpn_QlinqVpnNative_getStatsJson(JNIEnv *env,
     qlinq_vpn_session_get_stats(g_session, &st);
   pthread_mutex_unlock(&g_mu);
 
-  char json[4096];
+  char json[8192];
   qlinq_vpn_format_stats_json(&st, json, sizeof(json));
   return (*env)->NewStringUTF(env, json);
 }

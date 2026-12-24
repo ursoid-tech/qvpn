@@ -384,6 +384,45 @@ static bool parse_nm_connection(nm_plugin_ctx_t *ctx, GVariant *connection,
     goto done;
   }
 
+  const char *media_s = dict_lookup_str(data_dict, "media-lane");
+  if (media_s && *media_s) {
+    if (strcmp(media_s, "yes") == 0 || strcmp(media_s, "true") == 0 ||
+        strcmp(media_s, "1") == 0 || strcmp(media_s, "on") == 0)
+      cfg.auto_media_lane = true;
+    else if (strcmp(media_s, "no") == 0 || strcmp(media_s, "false") == 0 ||
+             strcmp(media_s, "0") == 0 || strcmp(media_s, "off") == 0)
+      cfg.auto_media_lane = false;
+    else {
+      snprintf(err_buf, err_cap, "invalid media-lane toggle");
+      goto done;
+    }
+  }
+
+  const char *audio_dl = dict_lookup_str(data_dict, "media-audio-deadline-ms");
+  if (audio_dl && *audio_dl) {
+    if (!nm_parse_u32(audio_dl, 1, 60000, &cfg.media_audio_budget_ms)) {
+      snprintf(err_buf, err_cap, "invalid media-audio-deadline-ms '%s'",
+               audio_dl);
+      goto done;
+    }
+    cfg.auto_media_lane = true;
+  }
+
+  const char *video_dl = dict_lookup_str(data_dict, "media-video-deadline-ms");
+  if (video_dl && *video_dl) {
+    if (!nm_parse_u32(video_dl, 1, 60000, &cfg.media_video_budget_ms)) {
+      snprintf(err_buf, err_cap, "invalid media-video-deadline-ms '%s'",
+               video_dl);
+      goto done;
+    }
+    cfg.auto_media_lane = true;
+  }
+
+  if (cfg.auto_media_lane && cfg.mode != QLINQ_VPN_MODE_AUTO) {
+    snprintf(err_buf, err_cap, "media lane options require auto mode");
+    goto done;
+  }
+
   const char *dev_s = dict_lookup_str(data_dict, "dev");
   if (dev_s && strlen(dev_s) >= IFNAMSIZ) {
     snprintf(err_buf, err_cap, "TUN interface name is too long");
@@ -657,7 +696,7 @@ static void handle_method_call(GDBusConnection *connection, const gchar *sender,
       memset(&st, 0, sizeof(st));
       if (ctx->session)
         qlinq_vpn_session_get_stats(ctx->session, &st);
-      char json[4096];
+      char json[8192];
       qlinq_vpn_format_stats_json(&st, json, sizeof(json));
       g_dbus_method_invocation_return_value(invocation,
                                             g_variant_new("(s)", json));

@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <math.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -82,10 +83,12 @@ typedef struct {
 
 typedef struct {
   uint64_t id;
+  uint64_t incarnation;
   int fd;
   struct sockaddr_storage local;
   socklen_t local_len;
   uint32_t ifindex;
+  bool egress_confined;
   transport_udp_gro_t *gro;
 } qlinq_vpn_udp_slot_t;
 
@@ -321,7 +324,19 @@ size_t qlinq_vpn_format_stats_json(const qlinq_vpn_stats_t *st, char *buf,
       "\"tx_expired_before_publish\":%llu,\"tx_dgram_aged_drops\":%llu,"
       "\"tx_aqm_drops\":%llu,\"rx_expired_in_tun_ring\":%llu,"
       "\"fec_recovered\":%llu,\"fec_decoded\":%llu,\"fec_lost\":%llu,"
+      "\"fec_pending_objects\":%llu,\"fec_oldest_pending_age_ms\":%llu,"
+      "\"fec_assembly_ms_total\":%llu,\"fec_assembly_ms_max\":%llu,"
+      "\"datagram_admission_waits\":%llu,"
+      "\"datagram_admission_wait_max_ns\":%llu,"
+      "\"publish_backpressure\":%llu,\"stream_egress_bytes\":%llu,"
+      "\"stream_egress_blocked\":%llu,\"repair_requests_sent\":%llu,"
+      "\"repair_requests_deferred\":%llu,\"repair_requests_received\":%llu,"
+      "\"repair_queue_failures\":%llu,\"repair_cache_misses\":%llu,"
+      "\"repair_build_failures\":%llu,\"recovery_cache_backpressure\":%llu,"
+      "\"recovery_checkpoints_pending\":%llu,"
+      "\"recovery_oldest_checkpoint_age_ms\":%llu,"
       "\"udp_packets_sent\":%llu,\"udp_bytes_sent\":%llu,"
+      "\"udp_would_block\":%llu,\"udp_send_errors\":%llu,"
       "\"proactive_source_symbols_sent\":%llu,"
       "\"proactive_source_bytes_sent\":%llu,"
       "\"proactive_parity_symbols_sent\":%llu,"
@@ -332,7 +347,8 @@ size_t qlinq_vpn_format_stats_json(const qlinq_vpn_stats_t *st, char *buf,
       "\"nacks_suppressed_by_deadline\":%llu,"
       "\"repairs_suppressed_by_deadline\":%llu,"
       "\"media_flows_detected\":%llu,\"media_packets_promoted\":%llu,"
-      "\"reconnects\":%llu,\"rtt_ms\":%u,\"active_paths\":%u,\"paths\":[",
+      "\"reconnects\":%llu,\"rtt_ms\":%u,\"active_paths\":%u,"
+      "\"multipath_negotiated\":%s,\"tls_hybrid\":%s,\"tls_group\":",
       st->connected ? "true" : "false", (unsigned long long)st->tx_packets,
       (unsigned long long)st->tx_bytes, (unsigned long long)st->rx_packets,
       (unsigned long long)st->rx_bytes, (unsigned long long)st->dropped_packets,
@@ -342,8 +358,28 @@ size_t qlinq_vpn_format_stats_json(const qlinq_vpn_stats_t *st, char *buf,
       (unsigned long long)st->rx_expired_in_tun_ring,
       (unsigned long long)st->fec_recovered,
       (unsigned long long)st->fec_decoded, (unsigned long long)st->fec_lost,
+      (unsigned long long)st->fec_pending_objects,
+      (unsigned long long)st->fec_oldest_pending_age_ms,
+      (unsigned long long)st->fec_assembly_ms_total,
+      (unsigned long long)st->fec_assembly_ms_max,
+      (unsigned long long)st->datagram_admission_waits,
+      (unsigned long long)st->datagram_admission_wait_max_ns,
+      (unsigned long long)st->publish_backpressure,
+      (unsigned long long)st->stream_egress_bytes,
+      (unsigned long long)st->stream_egress_blocked,
+      (unsigned long long)st->repair_requests_sent,
+      (unsigned long long)st->repair_requests_deferred,
+      (unsigned long long)st->repair_requests_received,
+      (unsigned long long)st->repair_queue_failures,
+      (unsigned long long)st->repair_cache_misses,
+      (unsigned long long)st->repair_build_failures,
+      (unsigned long long)st->recovery_cache_backpressure,
+      (unsigned long long)st->recovery_checkpoints_pending,
+      (unsigned long long)st->recovery_oldest_checkpoint_age_ms,
       (unsigned long long)st->udp_packets_sent,
       (unsigned long long)st->udp_bytes_sent,
+      (unsigned long long)st->udp_would_block,
+      (unsigned long long)st->udp_send_errors,
       (unsigned long long)st->proactive_source_symbols_sent,
       (unsigned long long)st->proactive_source_bytes_sent,
       (unsigned long long)st->proactive_parity_symbols_sent,
@@ -355,10 +391,18 @@ size_t qlinq_vpn_format_stats_json(const qlinq_vpn_stats_t *st, char *buf,
       (unsigned long long)st->repairs_suppressed_by_deadline,
       (unsigned long long)st->media_flows_detected,
       (unsigned long long)st->media_packets_promoted,
-      (unsigned long long)st->reconnects, st->rtt_ms, st->active_paths);
+      (unsigned long long)st->reconnects, st->rtt_ms, st->active_paths,
+      st->multipath_negotiated ? "true" : "false",
+      st->tls_hybrid ? "true" : "false");
+  off = json_append_escaped(buf, cap, off, st->tls_group);
+  off = json_append_fmt(buf, cap, off, ",\"paths\":[");
 
   for (size_t i = 0; i < st->path_count && i < QLINQ_VPN_MAX_UPLINKS; i++) {
     const qlinq_vpn_path_stats_t *p = &st->paths[i];
+    double rel_owd = isfinite(p->relative_one_way_delay_ms)
+                         ? p->relative_one_way_delay_ms
+                         : 0.0;
+    double ewma_lat = isfinite(p->ewma_latency_ms) ? p->ewma_latency_ms : 0.0;
     if (i > 0)
       off = json_append_fmt(buf, cap, off, ",");
     off = json_append_fmt(buf, cap, off, "{\"interface\":");
@@ -371,13 +415,16 @@ size_t qlinq_vpn_format_stats_json(const qlinq_vpn_stats_t *st, char *buf,
     off = json_append_fmt(
         buf, cap, off,
         ",\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"packets_sent\":%llu,"
-        "\"packets_acked\":%llu,\"packets_lost\":%llu,\"rtt_ms\":%u,"
-        "\"cwnd_bytes\":%u,\"bytes_in_flight\":%u}",
+        "\"packets_acked\":%llu,\"packets_lost\":%llu,\"bytes_acked\":%llu,"
+        "\"rtt_ms\":%u,\"cwnd_bytes\":%u,\"bytes_in_flight\":%u,"
+        "\"relative_one_way_delay_ms\":%.3f,\"ewma_latency_ms\":%.3f,"
+        "\"uplink_id\":%u,\"egress_confined\":%s}",
         (unsigned long long)p->tx_bytes, (unsigned long long)p->rx_bytes,
         (unsigned long long)p->packets_sent,
         (unsigned long long)p->packets_acked,
-        (unsigned long long)p->packets_lost, p->rtt_ms, p->cwnd_bytes,
-        p->bytes_in_flight);
+        (unsigned long long)p->packets_lost, (unsigned long long)p->bytes_acked,
+        p->rtt_ms, p->cwnd_bytes, p->bytes_in_flight, rel_owd, ewma_lat,
+        (unsigned)p->uplink_id, p->egress_confined ? "true" : "false");
   }
   off = json_append_fmt(buf, cap, off, "]}");
   return off;
@@ -732,15 +779,40 @@ static bool host_open(void *ctx, transport_drive_path_t *path) {
 #endif
   }
   (void)transport_udp_enable_recv_ecn(fd, family);
-  (void)transport_udp_enable_recv_pktinfo(fd, family);
+  bool pktinfo_ok = transport_udp_enable_recv_pktinfo(fd, family);
 
-  if ((path->interface_index || path->interface_name[0]) &&
-      !bind_socket_to_if(rt, fd, family, path->interface_index,
-                         path->interface_name)) {
-    emit_log(rt, 2, "cannot bind VPN path to interface %s",
-             path->interface_name);
-    close(fd);
-    return false;
+  if (path->interface_index == 0 && path->interface_name[0])
+    path->interface_index = if_nametoindex(path->interface_name);
+  else if (path->interface_index != 0 && !path->interface_name[0]) {
+    char ifn[IFNAMSIZ];
+    if (if_indextoname(path->interface_index, ifn))
+      snprintf(path->interface_name, sizeof(path->interface_name), "%s", ifn);
+  }
+
+  path->egress_confined = false;
+  if (path->interface_index || path->interface_name[0]) {
+    errno = 0;
+    bool device_bound = bind_socket_to_if(rt, fd, family, path->interface_index,
+                                          path->interface_name);
+    int bind_err = device_bound ? 0 : (errno ? errno : ENODEV);
+    bool pktinfo_confines = false;
+#if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_PKTINFO)
+    pktinfo_confines =
+        !device_bound && pktinfo_ok &&
+        (bind_err == EPERM || bind_err == EACCES) &&
+        path->interface_index != 0 &&
+        !transport_address_is_wildcard((const struct sockaddr *)&path->local);
+#else
+    (void)pktinfo_ok;
+    (void)bind_err;
+#endif
+    if (!device_bound && !pktinfo_confines) {
+      emit_log(rt, 2, "cannot bind VPN path to interface %s",
+               path->interface_name);
+      close(fd);
+      return false;
+    }
+    path->egress_confined = device_bound || pktinfo_confines;
   }
 
   if (bind(fd, (const struct sockaddr *)&path->local, path->local_len) != 0) {
@@ -786,10 +858,12 @@ static bool host_open(void *ctx, transport_drive_path_t *path) {
 
   rt->sockets[rt->socket_count++] = (qlinq_vpn_udp_slot_t){
       .id = path->id,
+      .incarnation = path->incarnation,
       .fd = fd,
       .local = path->local,
       .local_len = path->local_len,
       .ifindex = path->interface_index,
+      .egress_confined = path->egress_confined,
       .gro = gro,
   };
   return true;
@@ -809,6 +883,26 @@ static void host_close(void *ctx, const transport_drive_path_t *path) {
   }
 }
 
+static bool host_writable(void *ctx, const transport_drive_path_t *path) {
+  const qlinq_vpn_runtime_t *rt = ctx;
+  for (size_t i = 0; i < rt->socket_count; i++) {
+    if (rt->sockets[i].id == path->id) {
+      struct pollfd pfd = {.fd = rt->sockets[i].fd, .events = POLLOUT};
+      return poll(&pfd, 1, 0) != 0;
+    }
+  }
+  return true;
+}
+
+static bool host_input_pending(void *ctx) {
+  const qlinq_vpn_runtime_t *rt = ctx;
+  for (size_t i = 0; i < rt->socket_count; i++) {
+    if (rt->sockets[i].gro && transport_udp_gro_pending(rt->sockets[i].gro))
+      return true;
+  }
+  return false;
+}
+
 static ssize_t host_send(void *ctx, const transport_drive_path_t *path,
                          const struct sockaddr *source,
                          const struct sockaddr *destination,
@@ -816,17 +910,39 @@ static ssize_t host_send(void *ctx, const transport_drive_path_t *path,
                          uint8_t ecn, size_t max_gso_segments,
                          const struct iovec *datagrams, size_t count) {
   qlinq_vpn_runtime_t *rt = ctx;
-  int fd = -1;
+  const qlinq_vpn_udp_slot_t *slot = NULL;
   for (size_t i = 0; i < rt->socket_count; i++) {
     if (rt->sockets[i].id == path->id) {
-      fd = rt->sockets[i].fd;
+      slot = &rt->sockets[i];
       break;
     }
   }
-  if (fd < 0)
+  if (!slot) {
+    errno = ENODEV;
     return -1;
+  }
+  if (slot->incarnation != path->incarnation) {
+    errno = ESTALE;
+    return -1;
+  }
+  if (path->restrict_egress && !slot->egress_confined) {
+    errno = ENETUNREACH;
+    return -1;
+  }
 
-  if (transport_address_is_wildcard((const struct sockaddr *)&path->local)) {
+  uint32_t effective_ifindex =
+      interface_index ? interface_index : slot->ifindex;
+  const struct sockaddr *effective_source =
+      (source && source->sa_family != AF_UNSPEC)
+          ? source
+          : (const struct sockaddr *)&slot->local;
+
+  if (slot->egress_confined && effective_ifindex != 0) {
+    return transport_udp_send_batch_pktinfo(
+        slot->fd, destination, destination_len, effective_source,
+        effective_ifindex, datagrams, count, max_gso_segments, ecn);
+  }
+  if (transport_address_is_wildcard((const struct sockaddr *)&slot->local)) {
     struct sockaddr_storage wildcard_src;
     const struct sockaddr *pkt_src = source;
     if ((!pkt_src || pkt_src->sa_family == AF_UNSPEC) && interface_index != 0 &&
@@ -837,11 +953,11 @@ static ssize_t host_send(void *ctx, const transport_drive_path_t *path,
     }
     if (pkt_src && pkt_src->sa_family != AF_UNSPEC) {
       return transport_udp_send_batch_pktinfo(
-          fd, destination, destination_len, pkt_src, interface_index, datagrams,
-          count, max_gso_segments, ecn);
+          slot->fd, destination, destination_len, pkt_src, interface_index,
+          datagrams, count, max_gso_segments, ecn);
     }
   }
-  return transport_udp_send_batch_ecn(fd, destination, destination_len,
+  return transport_udp_send_batch_ecn(slot->fd, destination, destination_len,
                                       datagrams, count, max_gso_segments, ecn);
 }
 
@@ -2607,6 +2723,10 @@ static bool send_inner_packet(qlinq_vpn_runtime_t *rt, uint8_t *pkt, size_t len,
       .deadline_mode = deadline_mode,
       .deadline_budget_us =
           deadline_mode == QLINQ_DEADLINE_FINITE ? rem_us : 0ULL,
+      .fec_bucket_class =
+          (media_mode && rt->lane_count >= 3U && lane == &rt->lanes[2])
+              ? media_priority
+              : 0U,
   };
   qlinq_send_result_t res = transport_publish_ex(rt->transport, &obj);
   if (res == QLINQ_SEND_WOULD_BLOCK)
@@ -3112,9 +3232,14 @@ static void collect_stats_snapshot(qlinq_vpn_runtime_t *rt,
       dst->packets_sent = ps.packets_sent;
       dst->packets_acked = ps.packets_acked;
       dst->packets_lost = ps.packets_lost;
+      dst->bytes_acked = ps.bytes_acked;
       dst->rtt_ms = ps.smoothed_rtt_ms;
       dst->cwnd_bytes = ps.congestion_window_bytes;
       dst->bytes_in_flight = ps.bytes_in_flight;
+      dst->relative_one_way_delay_ms = ps.relative_one_way_delay_ms;
+      dst->ewma_latency_ms = ps.ewma_latency_ms;
+      dst->uplink_id = ps.uplink_id;
+      dst->egress_confined = ps.egress_confined;
 
       if (ps.state == QLINQ_PATH_ACTIVE) {
         active_paths++;
@@ -3137,8 +3262,30 @@ static void collect_stats_snapshot(qlinq_vpn_runtime_t *rt,
   out->fec_recovered = ts.ep.fec_objects_recovered;
   out->fec_decoded = ts.ep.fec_objects_decoded;
   out->fec_lost = ts.ep.fec_objects_lost;
+  out->fec_pending_objects = (uint64_t)ts.ep.fec_pending_objects;
+  out->fec_oldest_pending_age_ms = ts.ep.fec_oldest_pending_age_ms;
+  out->fec_assembly_ms_total = ts.ep.fec_assembly_ms_total;
+  out->fec_assembly_ms_max = ts.ep.fec_assembly_ms_max;
+  out->datagram_admission_waits = ts.ep.datagram_admission_waits;
+  out->datagram_admission_wait_max_ns = ts.ep.datagram_admission_wait_max_ns;
+  out->publish_backpressure = ts.ep.publish_backpressure;
+  out->stream_egress_bytes = (uint64_t)ts.ep.stream_egress_bytes;
+  out->stream_egress_blocked = ts.ep.stream_egress_blocked;
+  out->repair_requests_sent = ts.ep.repair_requests_sent;
+  out->repair_requests_deferred = ts.ep.repair_requests_deferred;
+  out->repair_requests_received = ts.ep.repair_requests_received;
+  out->repair_queue_failures = ts.ep.repair_queue_failures;
+  out->repair_cache_misses = ts.ep.repair_cache_misses;
+  out->repair_build_failures = ts.ep.repair_build_failures;
+  out->recovery_cache_backpressure = ts.ep.recovery_cache_backpressure;
+  out->recovery_checkpoints_pending =
+      (uint64_t)ts.ep.recovery_checkpoints_pending;
+  out->recovery_oldest_checkpoint_age_ms =
+      ts.ep.recovery_oldest_checkpoint_age_ms;
   out->udp_packets_sent = ts.ep.udp_packets_sent;
   out->udp_bytes_sent = ts.ep.udp_bytes_sent;
+  out->udp_would_block = ts.ep.udp_would_block;
+  out->udp_send_errors = ts.ep.udp_send_errors;
   out->proactive_source_symbols_sent = ts.ep.proactive_source_symbols_sent;
   out->proactive_source_bytes_sent = ts.ep.proactive_source_bytes_sent;
   out->proactive_parity_symbols_sent = ts.ep.proactive_parity_symbols_sent;
@@ -3157,10 +3304,13 @@ static void collect_stats_snapshot(qlinq_vpn_runtime_t *rt,
   out->connected = rt->peer_ready;
   transport_conn_stats_t cstats;
   memset(&cstats, 0, sizeof(cstats));
-  out->multipath_negotiated =
-      rt->transport && rt->active_conn &&
-      transport_get_conn_stats(rt->transport, rt->active_conn, &cstats) &&
-      cstats.multipath_negotiated;
+  if (rt->transport && rt->active_conn &&
+      transport_get_conn_stats(rt->transport, rt->active_conn, &cstats)) {
+    out->multipath_negotiated = cstats.multipath_negotiated;
+    out->tls_hybrid = cstats.peer.tls.exchange == QLINQ_TLS_EXCHANGE_HYBRID;
+    snprintf(out->tls_group, sizeof(out->tls_group), "%s",
+             cstats.peer.tls.selected_group_name);
+  }
 }
 
 static void sync_session_stats(qlinq_vpn_runtime_t *rt) {
@@ -3648,12 +3798,15 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
   transport_drive_host_t dhost = {
       .context = rt,
       .initial_time_ns = mono_ns(),
+      .supports_egress_confinement = true,
       .open = host_open,
       .close = host_close,
       .send = host_send,
+      .input_pending = host_input_pending,
       .monotonic_ns = host_mono_ns,
       .wall_time_ms = host_wall_ms,
       .random_bytes = host_rand,
+      .writable = host_writable,
   };
 
   qlinq_congestion_control_t cc_val = QLINQ_CC_BBR;

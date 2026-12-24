@@ -501,11 +501,24 @@ static void test_tunnel_mode(qlinq_vpn_mode_t mode, uint16_t port) {
   assert(st.paths[0].tx_bytes > 0);
   assert(st.paths[0].rx_bytes > 0);
 
-  char json_buf[2048];
+  char json_buf[8192];
   size_t jlen = qlinq_vpn_format_stats_json(&st, json_buf, sizeof(json_buf));
   assert(jlen > 0 && jlen < sizeof(json_buf));
   assert(strstr(json_buf, "\"interface\":\"lo\"") != NULL);
   assert(strstr(json_buf, "\"state\":\"active\"") != NULL);
+  assert(strstr(json_buf, "\"fec_pending_objects\":") != NULL);
+  assert(strstr(json_buf, "\"fec_oldest_pending_age_ms\":") != NULL);
+  assert(strstr(json_buf, "\"fec_assembly_ms_total\":") != NULL);
+  assert(strstr(json_buf, "\"fec_assembly_ms_max\":") != NULL);
+  assert(strstr(json_buf, "\"datagram_admission_waits\":") != NULL);
+  assert(strstr(json_buf, "\"datagram_admission_wait_max_ns\":") != NULL);
+  assert(strstr(json_buf, "\"publish_backpressure\":") != NULL);
+  assert(strstr(json_buf, "\"repair_requests_sent\":") != NULL);
+  assert(strstr(json_buf, "\"recovery_checkpoints_pending\":") != NULL);
+  assert(strstr(json_buf, "\"tls_group\":") != NULL);
+  assert(strstr(json_buf, "\"egress_confined\":") != NULL);
+  assert(strstr(json_buf, "\"ewma_latency_ms\":") != NULL);
+  assert(st.tls_group[0] != '\0');
 
   qlinq_vpn_session_destroy(cli);
   qlinq_vpn_session_destroy(srv);
@@ -2731,10 +2744,11 @@ static void test_auto_media_detection_bundle_and_adversarial(uint16_t port) {
   /* 12 DSCP + 2 audio + 8 video + 2 B-frame video + 2 RTCP + 1 IPv6 DSCP */
   assert(cli_st.media_packets_promoted == dscp_sent + 15U);
 
-  char json_buf[2048];
+  char json_buf[8192];
   size_t jlen =
       qlinq_vpn_format_stats_json(&cli_st, json_buf, sizeof(json_buf));
-  assert(jlen > 0 && strstr(json_buf, "\"media_flows_detected\":3") != NULL);
+  assert(jlen > 0 && jlen < sizeof(json_buf));
+  assert(strstr(json_buf, "\"media_flows_detected\":3") != NULL);
   assert(strstr(json_buf, "\"media_packets_promoted\":27") != NULL);
 
   /* 4. viewer reverse-direction RTCP feedback (srv sends 0 RTP packets):
