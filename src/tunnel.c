@@ -507,6 +507,17 @@ typedef struct {
   uint8_t old_tail;
 } qlinq_vpn_fq_t;
 
+typedef struct {
+  uint32_t peer_id;
+  uint64_t app_error_code;
+  char reason[128];
+} qlinq_vpn_pending_disconnect_t;
+
+typedef struct {
+  qlinq_vpn_state_t state;
+  char detail[128];
+} qlinq_vpn_pending_state_t;
+
 /* runtime state owned exclusively by the session worker thread */
 typedef struct {
   const qlinq_vpn_config_t *cfg;
@@ -519,6 +530,12 @@ typedef struct {
   uint32_t active_peer_id;
   uint32_t authed_peers[QLINQ_VPN_MAX_AUTHED_PEERS];
   uint8_t authed_sub_masks[QLINQ_VPN_MAX_AUTHED_PEERS];
+  qlinq_vpn_pending_disconnect_t
+      pending_disconnects[QLINQ_VPN_MAX_AUTHED_PEERS];
+  size_t pending_disconnect_count;
+  qlinq_vpn_pending_state_t pending_states[8];
+  size_t pending_state_count;
+  bool in_event_cb;
   qlinq_vpn_lane_t lanes[QLINQ_VPN_MAX_LANES];
   size_t lane_count;
   qlinq_content_type_t probe_content_type;
@@ -586,6 +603,16 @@ static void sync_session_stats(qlinq_vpn_runtime_t *rt);
 
 static void update_state(qlinq_vpn_runtime_t *rt, qlinq_vpn_state_t st,
                          const char *detail) {
+  if (rt->in_event_cb) {
+    /* defer state callbacks and stats sync until outside qlinq event callback
+     */
+    size_t idx = rt->pending_state_count < 8U ? rt->pending_state_count++ : 7U;
+    rt->pending_states[idx].state = st;
+    snprintf(rt->pending_states[idx].detail,
+             sizeof(rt->pending_states[idx].detail), "%s",
+             detail ? detail : "");
+    return;
+  }
   bool is_terminal =
       (st == QLINQ_VPN_STATE_STOPPED || st == QLINQ_VPN_STATE_FAILED);
   if (rt->terminal_state_emitted)
@@ -1998,6 +2025,25 @@ static bool on_record_callback(void *user_data, const qlinq_event_t *ev) {
   return true;
 }
 
+static void request_peer_disconnect(qlinq_vpn_runtime_t *rt, uint32_t peer_id,
+                                    uint64_t app_error_code,
+                                    const char *reason) {
+  if (!rt || !rt->endpoint || peer_id == 0)
+    return;
+  if (!rt->in_event_cb) {
+    (void)qlinq_endpoint_disconnect_peer_with_error(rt->endpoint, peer_id,
+                                                    app_error_code, reason);
+    return;
+  }
+  if (rt->pending_disconnect_count >= QLINQ_VPN_MAX_AUTHED_PEERS)
+    return;
+  qlinq_vpn_pending_disconnect_t *d =
+      &rt->pending_disconnects[rt->pending_disconnect_count++];
+  d->peer_id = peer_id;
+  d->app_error_code = app_error_code;
+  snprintf(d->reason, sizeof(d->reason), "%s", reason ? reason : "");
+}
+
 static void handle_qlinq_event(qlinq_vpn_runtime_t *rt,
                                const qlinq_event_t *ev) {
   if (!rt || !ev)
@@ -2018,8 +2064,7 @@ static void handle_qlinq_event(qlinq_vpn_runtime_t *rt,
       }
     } else if (rt->cfg->role == QLINQ_VPN_ROLE_SERVER) {
       if (!authed_peer_add(rt, ev->peer_id)) {
-        (void)qlinq_endpoint_disconnect_peer(rt->endpoint, ev->peer_id,
-                                             "connection limit");
+        request_peer_disconnect(rt, ev->peer_id, 0, "connection limit");
       }
     }
     break;
@@ -2044,9 +2089,9 @@ static void handle_qlinq_event(qlinq_vpn_runtime_t *rt,
         if (is_probe) {
           if (ev->delivery != rt->probe_delivery) {
             rt->active_peer_id = 0;
-            (void)qlinq_endpoint_disconnect_peer_with_error(
-                rt->endpoint, ev->peer_id, QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
-                "delivery mode mismatch");
+            request_peer_disconnect(rt, ev->peer_id,
+                                    QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
+                                    "delivery mode mismatch");
             fail_client_session(rt, "delivery mode mismatch with server");
             break;
           }
@@ -2059,9 +2104,9 @@ static void handle_qlinq_event(qlinq_vpn_runtime_t *rt,
           break;
         if (has_prefix(ev->stream_name, "qlinq-vpn/")) {
           rt->active_peer_id = 0;
-          (void)qlinq_endpoint_disconnect_peer_with_error(
-              rt->endpoint, ev->peer_id, QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
-              "delivery mode mismatch");
+          request_peer_disconnect(rt, ev->peer_id,
+                                  QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
+                                  "delivery mode mismatch");
           fail_client_session(rt, "delivery mode mismatch with server");
         }
         break;
@@ -2070,9 +2115,9 @@ static void handle_qlinq_event(qlinq_vpn_runtime_t *rt,
       if (is_probe) {
         if (ev->delivery != rt->probe_delivery) {
           rt->active_peer_id = 0;
-          (void)qlinq_endpoint_disconnect_peer_with_error(
-              rt->endpoint, ev->peer_id, QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
-              "delivery mode mismatch");
+          request_peer_disconnect(rt, ev->peer_id,
+                                  QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
+                                  "delivery mode mismatch");
           fail_client_session(rt, "delivery mode mismatch with server");
         }
         break;
@@ -2080,18 +2125,18 @@ static void handle_qlinq_event(qlinq_vpn_runtime_t *rt,
       if (!lane) {
         if (has_prefix(ev->stream_name, "qlinq-vpn/")) {
           rt->active_peer_id = 0;
-          (void)qlinq_endpoint_disconnect_peer_with_error(
-              rt->endpoint, ev->peer_id, QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
-              "delivery mode mismatch");
+          request_peer_disconnect(rt, ev->peer_id,
+                                  QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
+                                  "delivery mode mismatch");
           fail_client_session(rt, "delivery mode mismatch with server");
         }
         break;
       }
       if (ev->delivery != lane->delivery) {
         rt->active_peer_id = 0;
-        (void)qlinq_endpoint_disconnect_peer_with_error(
-            rt->endpoint, ev->peer_id, QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
-            "delivery mode mismatch");
+        request_peer_disconnect(rt, ev->peer_id,
+                                QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
+                                "delivery mode mismatch");
         fail_client_session(rt, "delivery mode mismatch with server");
         break;
       }
@@ -2116,8 +2161,8 @@ static void handle_qlinq_event(qlinq_vpn_runtime_t *rt,
         if (mode_mismatch)
           emit_log(rt, 1, "rejected peer with incompatible delivery mode");
         authed_peer_remove(rt, ev->peer_id);
-        (void)qlinq_endpoint_disconnect_peer_with_error(
-            rt->endpoint, ev->peer_id, QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
+        request_peer_disconnect(
+            rt, ev->peer_id, QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
             mode_mismatch ? "delivery mode mismatch" : "unexpected VPN track");
         break;
       }
@@ -2126,9 +2171,9 @@ static void handle_qlinq_event(qlinq_vpn_runtime_t *rt,
       if (ev->delivery != expected_delivery) {
         emit_log(rt, 1, "rejected peer with incompatible delivery mode");
         authed_peer_remove(rt, ev->peer_id);
-        (void)qlinq_endpoint_disconnect_peer_with_error(
-            rt->endpoint, ev->peer_id, QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
-            "delivery mode mismatch");
+        request_peer_disconnect(rt, ev->peer_id,
+                                QLINQ_VPN_APP_ERROR_CODE_PROTOCOL,
+                                "delivery mode mismatch");
         break;
       }
       if (is_probe)
@@ -2142,9 +2187,9 @@ static void handle_qlinq_event(qlinq_vpn_runtime_t *rt,
         if (rt->active_peer_id != 0) {
           uint32_t old_peer = rt->active_peer_id;
           authed_peer_remove(rt, old_peer);
-          (void)qlinq_endpoint_disconnect_peer_with_error(
-              rt->endpoint, old_peer, QLINQ_VPN_APP_ERROR_CODE_REPLACED,
-              "replaced by newer client");
+          request_peer_disconnect(rt, old_peer,
+                                  QLINQ_VPN_APP_ERROR_CODE_REPLACED,
+                                  "replaced by newer client");
         }
         rt->active_peer_id = ev->peer_id;
         reset_lane_subscriptions(rt, false, true);
@@ -2192,14 +2237,43 @@ static void handle_qlinq_event(qlinq_vpn_runtime_t *rt,
   }
 }
 
+static void on_event_callback(void *user_data, const qlinq_event_t *ev) {
+  qlinq_vpn_runtime_t *rt = user_data;
+  if (!rt || !ev)
+    return;
+  rt->in_event_cb = true;
+  handle_qlinq_event(rt, ev);
+  rt->in_event_cb = false;
+}
+
+static void flush_deferred_event_actions(qlinq_vpn_runtime_t *rt) {
+  if (!rt || rt->in_event_cb)
+    return;
+  size_t dc_count = rt->pending_disconnect_count;
+  rt->pending_disconnect_count = 0;
+  for (size_t i = 0; i < dc_count; i++) {
+    (void)qlinq_endpoint_disconnect_peer_with_error(
+        rt->endpoint, rt->pending_disconnects[i].peer_id,
+        rt->pending_disconnects[i].app_error_code,
+        rt->pending_disconnects[i].reason);
+  }
+  size_t st_count = rt->pending_state_count;
+  rt->pending_state_count = 0;
+  for (size_t i = 0; i < st_count; i++) {
+    update_state(rt, rt->pending_states[i].state, rt->pending_states[i].detail);
+  }
+}
+
 static void drain_qlinq_events(qlinq_vpn_runtime_t *rt) {
   if (!rt || !rt->ctx)
     return;
+  flush_deferred_event_actions(rt);
   qlinq_event_t ev;
   while (qlinq_next_event(rt->ctx, &ev)) {
     handle_qlinq_event(rt, &ev);
     qlinq_event_release(&ev);
   }
+  flush_deferred_event_actions(rt);
 }
 
 static void refresh_dgram_symbol_size(qlinq_vpn_runtime_t *rt) {
@@ -2219,7 +2293,8 @@ static qlinq_vpn_lane_t *select_packet_lane(qlinq_vpn_runtime_t *rt,
     return &rt->lanes[2];
   if (qlinq_vpn_classify_packet(pkt, ip_len) != QLINQ_VPN_PKT_DATAGRAM)
     return &rt->lanes[0];
-  refresh_dgram_symbol_size(rt);
+  if (rt->last_dgram_sym == 0)
+    refresh_dgram_symbol_size(rt);
   size_t fit = rt->last_dgram_sym;
   /* spill oversized UDP/ICMP onto reliable stream to avoid 2-symbol splits */
   if (fit == 0 || ip_len > fit)
@@ -2247,7 +2322,6 @@ static bool send_inner_packet(qlinq_vpn_runtime_t *rt, uint8_t *pkt, size_t len,
     if (rem_us == 0ULL)
       rem_us = 1ULL;
   }
-  refresh_dgram_symbol_size(rt);
   qlinq_vpn_clamp_tcp_mss(pkt, ip_len, effective_tcp_mss_mtu(rt));
 
   qlinq_vpn_lane_t *lane = select_packet_lane(rt, pkt, ip_len, deadline_mode);
@@ -2562,9 +2636,7 @@ static bool fq_drain_to_transport(qlinq_vpn_runtime_t *rt) {
                            node->expires_at_ns, node->media_priority,
                            node->media_keyframe)) {
       if (since_tick > 0) {
-        drain_qlinq_events(rt);
-        (void)qlinq_service(rt->ctx, 0);
-        drain_qlinq_events(rt);
+        (void)qlinq_endpoint_pump_tx(rt->endpoint);
         since_tick = 0;
         now_ns = mono_ns();
         if (send_inner_packet(rt, node->data, node->len, node->deadline_mode,
@@ -2607,9 +2679,7 @@ static bool fq_drain_to_transport(qlinq_vpn_runtime_t *rt) {
     fq_unlink_head(fq, bk);
     sent_any = true;
     if (++since_tick >= 32U) {
-      drain_qlinq_events(rt);
-      (void)qlinq_service(rt->ctx, 0);
-      drain_qlinq_events(rt);
+      (void)qlinq_endpoint_pump_tx(rt->endpoint);
       since_tick = 0;
       now_ns = mono_ns();
     }
@@ -2622,9 +2692,7 @@ static bool fq_drain_to_transport(qlinq_vpn_runtime_t *rt) {
       (void)qlinq_endpoint_flush(rt->endpoint);
     if (since_tick > 0 || fq->total_queued == 0 ||
         rt->cfg->mode == QLINQ_VPN_MODE_RELIABLE) {
-      drain_qlinq_events(rt);
-      (void)qlinq_service(rt->ctx, 0);
-      drain_qlinq_events(rt);
+      (void)qlinq_endpoint_pump_tx(rt->endpoint);
     }
   }
   return sent_any;
@@ -3449,6 +3517,8 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
       .log_user_data = rt,
       .record_callback = on_record_callback,
       .record_user_data = rt,
+      .event_callback = on_event_callback,
+      .event_user_data = rt,
   };
   rt->ctx = qlinq_context_create(&ctx_cfg);
   if (rt->ctx) {
@@ -3591,8 +3661,8 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
       }
     }
 
+    (void)qlinq_endpoint_pump_tx(rt->endpoint);
     drain_qlinq_events(rt);
-    refresh_dgram_symbol_size(rt);
     check_client_closing_error(rt);
     if (rt->fatal_failed)
       continue;
@@ -3631,7 +3701,8 @@ static int run_internal(const qlinq_vpn_config_t *cfg,
       last_cb_ns = now;
     }
     if (cfg->role == QLINQ_VPN_ROLE_CLIENT && !test_only &&
-        !rt->is_loopback_peer && now - last_ifscan_ns >= 5000000000ULL) {
+        cfg->uplink_count > 0 && !rt->is_loopback_peer &&
+        now - last_ifscan_ns >= 5000000000ULL) {
       refresh_primary_egress_label(rt);
       last_ifscan_ns = now;
     }
