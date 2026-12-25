@@ -82,9 +82,14 @@ typedef struct {
   uint64_t packets_sent;
   uint64_t packets_acked;
   uint64_t packets_lost;
+  uint64_t bytes_acked;
   uint32_t rtt_ms;
   uint32_t cwnd_bytes;
   uint32_t bytes_in_flight;
+  double relative_one_way_delay_ms;
+  double ewma_latency_ms;
+  uint8_t uplink_id;
+  bool egress_confined;
 } qlinq_vpn_path_stats_t;
 
 typedef struct {
@@ -100,8 +105,28 @@ typedef struct {
   uint64_t fec_recovered;
   uint64_t fec_decoded;
   uint64_t fec_lost;
+  uint64_t fec_pending_objects;
+  uint64_t fec_oldest_pending_age_ms;
+  uint64_t fec_assembly_ms_total;
+  uint64_t fec_assembly_ms_max;
+  uint64_t datagram_admission_waits;
+  uint64_t datagram_admission_wait_max_ns;
+  uint64_t publish_backpressure;
+  uint64_t stream_egress_bytes;
+  uint64_t stream_egress_blocked;
+  uint64_t repair_requests_sent;
+  uint64_t repair_requests_deferred;
+  uint64_t repair_requests_received;
+  uint64_t repair_queue_failures;
+  uint64_t repair_cache_misses;
+  uint64_t repair_build_failures;
+  uint64_t recovery_cache_backpressure;
+  uint64_t recovery_checkpoints_pending;
+  uint64_t recovery_oldest_checkpoint_age_ms;
   uint64_t udp_packets_sent;
   uint64_t udp_bytes_sent;
+  uint64_t udp_would_block;
+  uint64_t udp_send_errors;
   uint64_t proactive_source_symbols_sent;
   uint64_t proactive_source_bytes_sent;
   uint64_t proactive_parity_symbols_sent;
@@ -120,6 +145,8 @@ typedef struct {
   qlinq_vpn_path_stats_t paths[QLINQ_VPN_MAX_UPLINKS];
   bool connected;
   bool multipath_negotiated;
+  bool tls_hybrid;
+  char tls_group[32];
 } qlinq_vpn_stats_t;
 
 typedef int (*qlinq_vpn_protect_fd_fn)(int fd, void *user_data);

@@ -261,7 +261,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(nil)
                 return
             }
-            var jsonBuf = [CChar](repeating: 0, count: 4096)
+            var jsonBuf = [CChar](repeating: 0, count: 8192)
             let len = qlinq_vpn_ios_stats_json(h, &jsonBuf, jsonBuf.count)
             completionHandler(len > 0 ? Data(String(cString: jsonBuf).utf8) : nil)
         }

@@ -11,6 +11,7 @@
 #include <openssl/pem.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -501,11 +502,24 @@ static void test_tunnel_mode(qlinq_vpn_mode_t mode, uint16_t port) {
   assert(st.paths[0].tx_bytes > 0);
   assert(st.paths[0].rx_bytes > 0);
 
-  char json_buf[2048];
+  char json_buf[8192];
   size_t jlen = qlinq_vpn_format_stats_json(&st, json_buf, sizeof(json_buf));
   assert(jlen > 0 && jlen < sizeof(json_buf));
   assert(strstr(json_buf, "\"interface\":\"lo\"") != NULL);
   assert(strstr(json_buf, "\"state\":\"active\"") != NULL);
+  assert(strstr(json_buf, "\"fec_pending_objects\":") != NULL);
+  assert(strstr(json_buf, "\"fec_oldest_pending_age_ms\":") != NULL);
+  assert(strstr(json_buf, "\"fec_assembly_ms_total\":") != NULL);
+  assert(strstr(json_buf, "\"fec_assembly_ms_max\":") != NULL);
+  assert(strstr(json_buf, "\"datagram_admission_waits\":") != NULL);
+  assert(strstr(json_buf, "\"datagram_admission_wait_max_ns\":") != NULL);
+  assert(strstr(json_buf, "\"publish_backpressure\":") != NULL);
+  assert(strstr(json_buf, "\"repair_requests_sent\":") != NULL);
+  assert(strstr(json_buf, "\"recovery_checkpoints_pending\":") != NULL);
+  assert(strstr(json_buf, "\"tls_group\":") != NULL);
+  assert(strstr(json_buf, "\"egress_confined\":") != NULL);
+  assert(strstr(json_buf, "\"ewma_latency_ms\":") != NULL);
+  assert(st.tls_group[0] != '\0');
 
   qlinq_vpn_session_destroy(cli);
   qlinq_vpn_session_destroy(srv);
@@ -968,6 +982,27 @@ static bool stats_has_addr(const qlinq_vpn_stats_t *st, const char *addr) {
   return false;
 }
 
+typedef struct {
+  atomic_int protect_calls;
+  atomic_int bind_calls;
+} test_sock_hooks_t;
+
+static int test_protect_fd_cb(int fd, void *user_data) {
+  test_sock_hooks_t *h = user_data;
+  if (fd < 0)
+    return -1;
+  atomic_fetch_add(&h->protect_calls, 1);
+  return 0;
+}
+
+static int test_bind_iface_cb(int fd, const char *ifname, void *user_data) {
+  test_sock_hooks_t *h = user_data;
+  if (fd < 0 || !ifname || !*ifname)
+    return -1;
+  atomic_fetch_add(&h->bind_calls, 1);
+  return 0;
+}
+
 static void test_multipath_handoff(uint16_t port) {
   /* probe whether alternate 127.0.0.x addresses are bindable on lo */
   int probe = socket(AF_INET, SOCK_DGRAM, 0);
@@ -978,7 +1013,8 @@ static void test_multipath_handoff(uint16_t port) {
   assert(inet_pton(AF_INET, "127.0.0.2", &test_sin.sin_addr) == 1);
   if (bind(probe, (const struct sockaddr *)&test_sin, sizeof(test_sin)) != 0) {
     close(probe);
-    printf("ok 10 - SKIP multipath handoff test (127.0.0.2 not bindable)\n");
+    printf(
+        "ok 10 - SKIP multipath socket-hook test (127.0.0.2 not bindable)\n");
     return;
   }
   close(probe);
@@ -986,6 +1022,9 @@ static void test_multipath_handoff(uint16_t port) {
   uint32_t lo_idx = if_nametoindex("lo");
   uint8_t key[QLINQ_VPN_KEY_BYTES];
   assert(qlinq_vpn_genkey(key));
+
+  rx_box_t srv_rx;
+  box_init(&srv_rx);
 
   qlinq_vpn_config_t srv_cfg;
   qlinq_vpn_config_init(&srv_cfg, QLINQ_VPN_ROLE_SERVER);
@@ -995,6 +1034,8 @@ static void test_multipath_handoff(uint16_t port) {
   srv_cfg.port = port;
   srv_cfg.multipath = false;
   srv_cfg.configure_os_network = false;
+  srv_cfg.tun_output = on_rx_packet;
+  srv_cfg.tun_output_user_data = &srv_rx;
 
   char err[256] = {0};
   qlinq_vpn_session_t *srv =
@@ -1002,13 +1043,17 @@ static void test_multipath_handoff(uint16_t port) {
   assert(srv != NULL);
   assert(qlinq_vpn_session_wait_connected(srv, 5000, err, sizeof(err)));
 
-  /* fill all 4 path slots: wildcard slot 0 + 3 discovered interfaces */
+  /* fill all 4 path slots: wildcard slot 0 + 3 alternate addresses */
   qlinq_vpn_test_iface_t initial[3] = {
       make_test_iface("127.0.0.2", lo_idx, "lo"),
       make_test_iface("127.0.0.3", lo_idx, "lo"),
       make_test_iface("127.0.0.4", lo_idx, "lo"),
   };
   qlinq_vpn_test_set_ifaces(initial, 3, true);
+
+  test_sock_hooks_t hooks;
+  atomic_init(&hooks.protect_calls, 0);
+  atomic_init(&hooks.bind_calls, 0);
 
   qlinq_vpn_config_t cli_cfg;
   qlinq_vpn_config_init(&cli_cfg, QLINQ_VPN_ROLE_CLIENT);
@@ -1018,6 +1063,10 @@ static void test_multipath_handoff(uint16_t port) {
   cli_cfg.multipath = true;
   cli_cfg.configure_os_network = false;
   cli_cfg.fwmark = 0;
+  cli_cfg.protect_fd = test_protect_fd_cb;
+  cli_cfg.protect_user_data = &hooks;
+  cli_cfg.bind_iface = test_bind_iface_cb;
+  cli_cfg.bind_iface_user_data = &hooks;
 
   qlinq_vpn_session_t *cli =
       qlinq_vpn_session_start(&cli_cfg, err, sizeof(err));
@@ -1028,7 +1077,8 @@ static void test_multipath_handoff(uint16_t port) {
   bool full = false;
   for (int i = 0; i < 30; i++) {
     qlinq_vpn_session_get_stats(cli, &st);
-    if (st.path_count == 4 && stats_has_addr(&st, "127.0.0.2")) {
+    if (st.path_count == 4 && stats_has_addr(&st, "127.0.0.2") &&
+        stats_has_addr(&st, "127.0.0.3") && stats_has_addr(&st, "127.0.0.4")) {
       assert(st.multipath_negotiated);
       full = true;
       break;
@@ -1037,30 +1087,19 @@ static void test_multipath_handoff(uint16_t port) {
     nanosleep(&nap, NULL);
   }
   assert(full);
+  assert(atomic_load(&hooks.protect_calls) >= 4);
+  assert(atomic_load(&hooks.bind_calls) >= 3);
 
-  /* replace 127.0.0.2 with 127.0.0.5; vanished slot must retire so .5 joins */
-  qlinq_vpn_test_iface_t handoff[3] = {
-      make_test_iface("127.0.0.3", lo_idx, "lo"),
-      make_test_iface("127.0.0.4", lo_idx, "lo"),
-      make_test_iface("127.0.0.5", lo_idx, "lo"),
-  };
-  qlinq_vpn_test_set_ifaces(handoff, 3, true);
+  uint8_t pkt[96];
+  size_t pkt_len = build_ipv4_tcp_syn(pkt, 1460);
+  assert(qlinq_vpn_session_inject_packet(cli, pkt, pkt_len));
+  assert(box_wait_count(&srv_rx, 1, 3000));
 
-  bool switched = false;
-  for (int i = 0; i < 65; i++) {
-    qlinq_vpn_session_get_stats(cli, &st);
-    if (!stats_has_addr(&st, "127.0.0.2") && stats_has_addr(&st, "127.0.0.5")) {
-      switched = true;
-      break;
-    }
-    struct timespec nap = {.tv_sec = 0, .tv_nsec = 100000000L};
-    nanosleep(&nap, NULL);
-  }
   qlinq_vpn_test_set_ifaces(NULL, 0, false);
   qlinq_vpn_session_destroy(cli);
   qlinq_vpn_session_destroy(srv);
-  assert(switched);
-  printf("ok 10 - multipath scan retires vanished paths and admits handoff\n");
+  box_destroy(&srv_rx);
+  printf("ok 10 - multipath socket hooks and 4-path tunnel via qlinq.h\n");
 }
 #endif
 
@@ -2731,10 +2770,11 @@ static void test_auto_media_detection_bundle_and_adversarial(uint16_t port) {
   /* 12 DSCP + 2 audio + 8 video + 2 B-frame video + 2 RTCP + 1 IPv6 DSCP */
   assert(cli_st.media_packets_promoted == dscp_sent + 15U);
 
-  char json_buf[2048];
+  char json_buf[8192];
   size_t jlen =
       qlinq_vpn_format_stats_json(&cli_st, json_buf, sizeof(json_buf));
-  assert(jlen > 0 && strstr(json_buf, "\"media_flows_detected\":3") != NULL);
+  assert(jlen > 0 && jlen < sizeof(json_buf));
+  assert(strstr(json_buf, "\"media_flows_detected\":3") != NULL);
   assert(strstr(json_buf, "\"media_packets_promoted\":27") != NULL);
 
   /* 4. viewer reverse-direction RTCP feedback (srv sends 0 RTP packets):

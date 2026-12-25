@@ -181,7 +181,7 @@ static void format_bytes(uint64_t bytes, char out[32]) {
 static void cli_stats_printer(const qlinq_vpn_stats_t *st, void *ud) {
   bool as_json = ud && *(const bool *)ud;
   if (as_json) {
-    char buf[4096];
+    char buf[8192];
     qlinq_vpn_format_stats_json(st, buf, sizeof(buf));
     fprintf(stderr, "%s\n", buf);
     return;
@@ -197,11 +197,23 @@ static void cli_stats_printer(const qlinq_vpn_stats_t *st, void *ud) {
   fprintf(
       stderr,
       "qlinq-vpn: connected=%s active_paths=%u/%zu rtt=%u ms "
-      "tx=%s (%llu pkts) rx=%s (%llu pkts) fec=%llu/%llu/%llu\n",
+      "tx=%s (%llu pkts) rx=%s (%llu pkts) fec=%llu/%llu/%llu",
       st->connected ? "yes" : "no", st->active_paths, st->path_count,
       st->rtt_ms, tx_b, (unsigned long long)st->tx_packets, rx_b,
       (unsigned long long)st->rx_packets, (unsigned long long)st->fec_recovered,
       (unsigned long long)st->fec_decoded, (unsigned long long)st->fec_lost);
+  if (st->tls_group[0])
+    fprintf(stderr, " tls=%s%s", st->tls_group,
+            st->tls_hybrid ? "(hybrid)" : "");
+  if (st->fec_pending_objects > 0 || st->datagram_admission_waits > 0)
+    fprintf(stderr, " pending=%llu waits=%llu",
+            (unsigned long long)st->fec_pending_objects,
+            (unsigned long long)st->datagram_admission_waits);
+  if (st->media_flows_detected > 0 || st->media_packets_promoted > 0)
+    fprintf(stderr, " media=%llu/%llu",
+            (unsigned long long)st->media_flows_detected,
+            (unsigned long long)st->media_packets_promoted);
+  fputc('\n', stderr);
 
   for (size_t i = 0; i < st->path_count; i++) {
     const qlinq_vpn_path_stats_t *p = &st->paths[i];
