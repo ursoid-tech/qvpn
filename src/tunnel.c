@@ -56,10 +56,19 @@
 #define FQ_QUANTUM_BYTES 1500
 #define FQ_CODEL_TARGET_NS 10000000ULL
 #define FQ_CODEL_INTERVAL_NS 100000000ULL
+#define QLINQ_VPN_PROTO_ERROR_AUTH 0x02U
+#define QLINQ_VPN_PROTO_ERROR_TLS_POLICY 0x31U
 #define QLINQ_VPN_APP_ERROR_CODE_PROTOCOL 0x100U
 #define QLINQ_VPN_APP_ERROR_CODE_REPLACED 0x104U
 #define QLINQ_VPN_FEC_SYMBOL_FRAME_OVERHEAD 9U
 #define QLINQ_VPN_MAX_AUTHED_PEERS 32U
+
+_Static_assert(
+    QLINQ_VPN_APP_ERROR_CODE_PROTOCOL >= QLINQ_APP_ERROR_MIN,
+    "VPN protocol close code must stay outside qlinq protocol range");
+_Static_assert(
+    QLINQ_VPN_APP_ERROR_CODE_REPLACED >= QLINQ_APP_ERROR_MIN,
+    "VPN replaced close code must stay outside qlinq protocol range");
 
 typedef struct {
   uint8_t data[QLINQ_VPN_MAX_PACKET_SIZE];
@@ -1911,7 +1920,8 @@ static bool classify_fatal_client_close(const qlinq_disconnect_t *d,
   bool fatal_app =
       replaced ||
       (d->application_error &&
-       (d->error_code == 0x101U || d->error_code == 0x103U ||
+       (d->error_code == QLINQ_VPN_PROTO_ERROR_AUTH ||
+        d->error_code == QLINQ_VPN_PROTO_ERROR_TLS_POLICY ||
         (d->error_code == QLINQ_VPN_APP_ERROR_CODE_PROTOCOL && d->reason &&
          (strstr(d->reason, "delivery mode") != NULL ||
           strstr(d->reason, "unexpected VPN track") != NULL))));
@@ -2347,7 +2357,10 @@ static bool send_inner_packet(qlinq_vpn_runtime_t *rt, uint8_t *pkt, size_t len,
               ? media_priority
               : 0U,
   };
-  qlinq_send_result_t res = qlinq_stream_send(lane->pub, &rec);
+  qlinq_send_result_t res =
+      (is_reliable && rt->active_peer_id != 0)
+          ? qlinq_stream_send_peer(lane->pub, rt->active_peer_id, &rec)
+          : qlinq_stream_send(lane->pub, &rec);
   if (res == QLINQ_SEND_WOULD_BLOCK)
     return false;
   lane->next_seq++;

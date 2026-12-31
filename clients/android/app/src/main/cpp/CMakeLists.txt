@@ -11,7 +11,6 @@ endif()
 set(QUICLY_SRCS
   ${QLINQ_DIR}/deps/quicly/lib/quicly.c
   ${QLINQ_DIR}/deps/quicly/lib/flexicast.c
-  ${QLINQ_DIR}/deps/quicly/lib/flexicast_cc_multicast.c
   ${QLINQ_DIR}/deps/quicly/lib/flexicast_session.c
   ${QLINQ_DIR}/deps/quicly/lib/bplus_ranges.c
   ${QLINQ_DIR}/deps/quicly/lib/defaults.c
@@ -55,6 +54,7 @@ set(QLINQ_ENGINE_SRCS
   ${QLINQ_DIR}/src/common/transport_flexicast.c
   ${QLINQ_DIR}/src/common/transport_flexicast_dispatch.c
   ${QLINQ_DIR}/src/common/transport_flexicast_host.c
+  ${QLINQ_DIR}/src/common/transport_group_cc.c
   ${QLINQ_DIR}/src/common/transport_scheduler.c
   ${QLINQ_DIR}/src/common/transport_repair_policy.c
   ${QLINQ_DIR}/src/common/transport_policy_scheduler.c

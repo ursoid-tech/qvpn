@@ -4,7 +4,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 url=https://github.com/sleepybishop/qlinq.git
-revision=cf8f1f2c2f73bf7c64d4a92fed087d3f071e15ad
+revision=afb6dd75e8f2fa3c3cb95d0600cd79dc3c894ac3
 target=$root/deps/qlinq
 
 if [ ! -e "$target" ]; then

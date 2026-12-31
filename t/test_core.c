@@ -1274,10 +1274,54 @@ static void test_permanent_tls_failure_no_retry(uint16_t port) {
   assert(states.failed_count == 1);
   pthread_mutex_unlock(&states.mu);
 
+  /* TLS policy mismatch (require-hybrid vs classical) must also terminate once
+   * without retry (0x31 protocol close when hybrid is available, or init fail)
+   */
+  qlinq_vpn_config_t pq_cfg;
+  qlinq_vpn_config_init(&pq_cfg, QLINQ_VPN_ROLE_CLIENT);
+  memcpy(pq_cfg.key, key, QLINQ_VPN_KEY_BYTES);
+  snprintf(pq_cfg.server_host, sizeof(pq_cfg.server_host), "127.0.0.1");
+  pq_cfg.port = port;
+  pq_cfg.pq = QLINQ_VPN_PQ_REQUIRE_HYBRID;
+  pq_cfg.multipath = false;
+  pq_cfg.configure_os_network = false;
+  pq_cfg.fwmark = 0;
+
+  t0 = test_now_ms();
+  assert(qlinq_vpn_client_test(&pq_cfg, 4000, err, sizeof(err)) != 0);
+  elapsed = test_now_ms() - t0;
+  assert(elapsed < 1500ULL);
+  assert(strstr(err, "timed out") == NULL);
+
+  pthread_cond_destroy(&states.cv);
+  pthread_mutex_destroy(&states.mu);
+  memset(&states, 0, sizeof(states));
+  pthread_mutex_init(&states.mu, NULL);
+  pthread_cond_init(&states.cv, NULL);
+  pq_cfg.state_cb = on_state_counter;
+  pq_cfg.state_user_data = &states;
+
+  cli = qlinq_vpn_session_start(&pq_cfg, err, sizeof(err));
+  assert(cli != NULL);
+  assert(!qlinq_vpn_session_wait_connected(cli, 3000, err, sizeof(err)));
+  assert(strstr(err, "timed out") == NULL);
+
+  nanosleep(&settle, NULL);
+  qlinq_vpn_session_get_stats(cli, &st);
+  assert(!st.connected && st.reconnects == 0);
+
+  qlinq_vpn_session_destroy(cli);
+  pthread_mutex_lock(&states.mu);
+  assert(states.connected_count == 0);
+  assert(states.reconnecting_count == 0);
+  assert(states.failed_count == 1);
+  pthread_mutex_unlock(&states.mu);
+
   qlinq_vpn_session_destroy(srv);
   pthread_cond_destroy(&states.cv);
   pthread_mutex_destroy(&states.mu);
-  printf("ok 12 - permanent TLS key failure terminates once without retry\n");
+  printf("ok 12 - permanent TLS key and policy failures terminate once without "
+         "retry\n");
 }
 
 static void test_spoofed_source_busy_and_detached_tun(uint16_t port) {
